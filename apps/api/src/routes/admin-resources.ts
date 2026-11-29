@@ -1214,9 +1214,10 @@ export async function adminResourceRoutes(app: FastifyInstance) {
       // Always prefer dialplan durations (redirect left Stasis before talk time)
       if (disposition === "ANSWERED" || body.billsec > 0) await cdrAnswered(body.callId);
       // cdrEnd: first finalize, or enrich billsec=0→N; never rewrite finished billsec>0
+      // duration=0 from empty CDR(duration) must not win over billsec / wall-clock.
       await cdrEnd(body.callId, disposition, {
         billsec: body.billsec,
-        duration: body.duration ?? body.billsec,
+        duration: body.duration && body.duration > 0 ? body.duration : undefined,
       });
       await applyQos();
       if (body.queueNumber) {
@@ -1259,7 +1260,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     if (disposition === "ANSWERED" || body.billsec > 0) await cdrAnswered(body.callId);
     await cdrEnd(body.callId, disposition, {
       billsec: body.billsec,
-      duration: body.duration ?? body.billsec,
+      duration: body.duration && body.duration > 0 ? body.duration : undefined,
     });
     await applyQos();
     if (agentExtNew) {

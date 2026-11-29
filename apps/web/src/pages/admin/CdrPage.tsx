@@ -191,7 +191,7 @@ export function CdrPage() {
                       <td>
                         <span className="badge">{r.disposition ? tr(r.disposition) : "—"}</span>
                       </td>
-                      <td className="col-num">{r.duration ?? 0}s</td>
+                      <td className="col-num">{Math.max(r.duration ?? 0, r.billsec ?? 0)}s</td>
                       <td className="font-mono text-xs">{r.extensionNumber ?? "—"}</td>
                       <td className="col-num text-xs">{r.mos != null ? r.mos.toFixed(2) : "—"}</td>
                       <td>{r.dndFlag ? tr("yes") : "—"}</td>
@@ -224,7 +224,7 @@ export function CdrPage() {
                                   [tr("Started"), fmtTime(r.startedAt)],
                                   [tr("Answered"), fmtTime(r.answeredAt)],
                                   [tr("Ended"), fmtTime(r.endedAt)],
-                                  [tr("Duration"), `${r.duration ?? 0}s`],
+                                  [tr("Duration"), `${Math.max(r.duration ?? 0, r.billsec ?? 0)}s`],
                                   [tr("Talk time"), `${r.billsec ?? 0}s`],
                                   [tr("Wait"), r.waitSec != null ? `${r.waitSec}s` : "—"],
                                   ["DID", r.did ?? "—"],

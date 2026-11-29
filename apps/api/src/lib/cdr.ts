@@ -231,6 +231,11 @@ export async function cdrAnswered(callId: string): Promise<void> {
   }
 }
 
+/** Dialplan often posts duration=0 when CDR(duration) is empty; treat 0 as absent. */
+function positiveSec(n: number | undefined | null): number | undefined {
+  return n != null && n > 0 ? n : undefined;
+}
+
 export async function cdrEnd(
   callId: string,
   disposition?: string,
@@ -242,14 +247,14 @@ export async function cdrEnd(
   const endedAt = new Date();
   const startedAt = mem?.startedAt ?? endedAt;
   const answeredAt = mem?.answeredAt;
-  const duration =
-    overrides?.duration ??
-    Math.max(0, Math.round((endedAt.getTime() - startedAt.getTime()) / 1000));
+  const wallClock = Math.max(0, Math.round((endedAt.getTime() - startedAt.getTime()) / 1000));
   const billsec =
-    overrides?.billsec ??
+    positiveSec(overrides?.billsec) ??
     (answeredAt
       ? Math.max(0, Math.round((endedAt.getTime() - answeredAt.getTime()) / 1000))
       : 0);
+  // Never let a zero dialplan duration clobber wall-clock / talk time.
+  const duration = Math.max(positiveSec(overrides?.duration) ?? wallClock, billsec);
 
   let finalized = false;
   try {
@@ -259,20 +264,52 @@ export async function cdrEnd(
       if (!row) return;
 
       const existingBill = row.billsec ?? 0;
+      const existingDur = row.duration ?? 0;
 
-      // Finished with talk time: never rewrite (retry / late override).
+      // Finished with talk time: allow a one-shot duration backfill when duration
+      // stayed 0 (dialplan posted duration=0 while billsec was enriched).
       if (row.endedAt && existingBill > 0) {
+        if (existingDur === 0) {
+          const rowWall =
+            row.startedAt && row.endedAt
+              ? Math.max(0, Math.round((row.endedAt.getTime() - row.startedAt.getTime()) / 1000))
+              : 0;
+          const fixedDur = Math.max(
+            positiveSec(overrides?.duration) ?? 0,
+            existingBill,
+            rowWall,
+          );
+          if (fixedDur > 0) {
+            await tx
+              .update(cdr)
+              .set({ duration: fixedDur })
+              .where(and(eq(cdr.id, row.id), eq(cdr.callId, callId)));
+            cdrMetrics.endEnriched++;
+            return;
+          }
+        }
         cdrMetrics.endNoopFinished++;
         return;
       }
 
       // Finished with billsec=0: allow dialplan finalize enrichment once.
       if (row.endedAt && existingBill === 0 && overrides && (overrides.billsec ?? 0) > 0) {
+        const enrichBill = overrides.billsec!;
+        const rowWall =
+          row.startedAt && row.endedAt
+            ? Math.max(0, Math.round((row.endedAt.getTime() - row.startedAt.getTime()) / 1000))
+            : 0;
+        const enrichDur = Math.max(
+          positiveSec(overrides.duration) ?? 0,
+          positiveSec(row.duration) ?? 0,
+          enrichBill,
+          rowWall,
+        );
         await tx
           .update(cdr)
           .set({
-            billsec: overrides.billsec!,
-            duration: overrides.duration ?? row.duration ?? overrides.billsec!,
+            billsec: enrichBill,
+            duration: enrichDur,
             disposition: disposition ?? row.disposition ?? "ANSWERED",
             ...(row.answeredAt ? {} : { answeredAt: endedAt }),
           })
@@ -327,8 +364,9 @@ export async function cdrEnd(
 }
 
 /**
- * Heal a finalized NOANSWER / billsec=0 row when a keepable recording proves
- * the call was connected (e.g. caller BYE aborted dialplan CDR before curl).
+ * Heal a CDR when a keepable recording (or talk time) proves the stored
+ * duration/billsec is wrong — e.g. dialplan posted duration=0, or ChannelDestroyed
+ * finalized NOANSWER before the hangup CDR curl.
  */
 export async function cdrHealFromRecording(
   callId: string,
@@ -342,16 +380,26 @@ export async function cdrHealFromRecording(
       const [row] = await tx.select().from(cdr).where(eq(cdr.callId, callId)).limit(1);
       if (!row) return;
       const bill = row.billsec ?? 0;
-      if (bill > 0) return;
+      const dur = row.duration ?? 0;
       const disp = (row.disposition ?? "").toUpperCase();
-      if (disp && disp !== "NOANSWER" && disp !== "FAILED" && disp !== "BUSY") return;
+      const unanswered =
+        !disp || disp === "NOANSWER" || disp === "FAILED" || disp === "BUSY";
+      // Already has talk time and a positive duration — nothing to fix.
+      if (bill > 0 && dur > 0 && !unanswered) return;
       const answeredAt = row.answeredAt ?? row.startedAt ?? new Date();
+      const newBill = bill > 0 ? bill : durationSec;
+      const rowWall =
+        row.startedAt && row.endedAt
+          ? Math.max(0, Math.round((row.endedAt.getTime() - row.startedAt.getTime()) / 1000))
+          : 0;
+      const newDur = Math.max(dur, durationSec, newBill, rowWall);
+      if (newBill === bill && newDur === dur && !unanswered) return;
       await tx
         .update(cdr)
         .set({
           disposition: "ANSWERED",
-          billsec: durationSec,
-          duration: Math.max(row.duration ?? 0, durationSec),
+          billsec: newBill,
+          duration: newDur,
           answeredAt,
           ...(row.endedAt ? {} : { endedAt: new Date() }),
         })

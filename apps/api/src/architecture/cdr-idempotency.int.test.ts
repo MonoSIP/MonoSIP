@@ -150,6 +150,40 @@ describe("CDR idempotency — Stasis cdrStart/cdrEnd", () => {
     expect(row?.disposition).toBe("ANSWERED");
   });
 
+  it("cdrEnd ignores duration=0 override so wall-clock / billsec win", async () => {
+    const id = cid();
+    callIds.push(id);
+    await cdrStart({
+      callId: id,
+      direction: "inbound",
+      caller: "90555",
+      callee: "100",
+    });
+    await cdrAnswered(id);
+    await new Promise((r) => setTimeout(r, 20));
+    // Dialplan often posts CDR(duration)=0 while ANSWEREDTIME is correct.
+    await cdrEnd(id, "ANSWERED", { billsec: 166, duration: 0 });
+    const [row] = await db.select().from(cdr).where(eq(cdr.callId, id));
+    expect(row?.billsec).toBe(166);
+    expect(row?.duration ?? 0).toBeGreaterThanOrEqual(166);
+  });
+
+  it("cdrEnd backfills duration when finished billsec>0 but duration stayed 0", async () => {
+    const id = cid();
+    callIds.push(id);
+    await cdrStart({
+      callId: id,
+      direction: "inbound",
+      caller: "90555",
+      callee: "100",
+    });
+    await cdrEnd(id, "ANSWERED", { billsec: 0, duration: 0 });
+    await cdrEnd(id, "ANSWERED", { billsec: 166, duration: 0 });
+    const [row] = await db.select().from(cdr).where(eq(cdr.callId, id));
+    expect(row?.billsec).toBe(166);
+    expect(row?.duration ?? 0).toBeGreaterThanOrEqual(166);
+  });
+
   it("cdrEnd override after finished billsec>0 does not rewrite", async () => {
     const id = cid();
     callIds.push(id);
