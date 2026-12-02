@@ -47,7 +47,13 @@ vi.mock("../db/client.js", () => {
   };
 });
 
-import { holdMusicSuggest, queueSelfPauseLines, queueSelfUnpauseLines, writeAsteriskConfig } from "./config-writer.js";
+import {
+  holdMusicSuggest,
+  outboundRecordingPrepLines,
+  queueSelfPauseLines,
+  queueSelfUnpauseLines,
+  writeAsteriskConfig,
+} from "./config-writer.js";
 
 // Must match the authoritative policy set in lib/call-policy.ts (EMERGENCY).
 // The generated [from-internal] emergency shortcuts exist so these numbers
@@ -130,6 +136,14 @@ describe("writeAsteriskConfig emergency dialplan", () => {
     expect(trunkSection).toContain("Set(MONOSIP_CDR_DONE=1)");
   });
 
+  it("stamps caller id on the outbound catch-all before Stasis", () => {
+    const start = dialplan.indexOf("exten => _X.,1,NoOp(Outbound ${EXTEN})");
+    expect(start).toBeGreaterThanOrEqual(0);
+    const section = dialplan.slice(start, dialplan.indexOf("\n\n", start));
+    expect(section).toContain("Set(MONOSIP_CID=${CALLERID(num)})");
+    expect(section.indexOf("MONOSIP_CID")).toBeLessThan(section.indexOf("Stasis(monosip-outbound"));
+  });
+
   it("posts CDR on monosip-flow-dial hangup when caller BYEs mid-bridge", () => {
     const flow = dialplan.indexOf("[monosip-flow-dial]");
     expect(flow).toBeGreaterThanOrEqual(0);
@@ -137,6 +151,31 @@ describe("writeAsteriskConfig emergency dialplan", () => {
     expect(section).toContain("exten => h,1,NoOp(Flow dial hangup)");
     expect(section).toContain("Set(MONOSIP_CDR_DONE=1)");
     expect(section).toContain("Flow dial answered — CDR");
+  });
+});
+
+describe("outboundRecordingPrepLines", () => {
+  it("starts MixMonitor for always/external callers and pushes hangup register", () => {
+    const lines = outboundRecordingPrepLines([
+      { number: "130", recordingMode: "always" },
+      { number: "131", recordingMode: "external" },
+      { number: "132", recordingMode: "off" },
+    ]).join("\n");
+    expect(lines).toContain('"${CALLERID(num)}" = "130"');
+    expect(lines).toContain('"${CALLERID(num)}" = "131"');
+    expect(lines).not.toContain('"132"');
+    expect(lines).toContain("MixMonitor(/var/spool/asterisk/recording/${UNIQUEID}-out.wav)");
+    expect(lines).toContain("hangup_handler_push)=monosip-rec-hangup,s,1");
+    expect(lines).toContain('GotoIf($["${MONOSIP_FLOWREC}" = "1" | "${MONOSIP_RECFILE}" != ""]?outstasis)');
+  });
+
+  it("skips MixMonitor when no extension records outbound", () => {
+    const lines = outboundRecordingPrepLines([
+      { number: "130", recordingMode: "off" },
+      { number: "131", recordingMode: "on_demand" },
+    ]);
+    expect(lines.join("\n")).not.toContain("MixMonitor");
+    expect(lines.join("\n")).toContain("Set(MONOSIP_CID=${CALLERID(num)})");
   });
 });
 

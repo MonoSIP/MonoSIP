@@ -253,6 +253,35 @@ export function trunkCliNameLines(endpointId: string, callerId?: string | null):
   ];
 }
 
+/**
+ * Before Stasis(monosip-outbound): MixMonitor + hangup register for callers whose
+ * recordingMode is always or external. The _X. catch-all never hit extension
+ * dialplan, so without this outbound CDR rows stay without a recording file.
+ */
+export function outboundRecordingPrepLines(
+  exts: Array<{ number: string; recordingMode?: string | null }>,
+): string[] {
+  const cond = exts
+    .filter((e) => e.recordingMode === "always" || e.recordingMode === "external")
+    .map((e) => e.number)
+    .filter((n) => /^\d+$/.test(n))
+    .map((n) => `"\${CALLERID(num)}" = "${n}"`)
+    .join(" | ");
+  const lines = [` same => n,Set(MONOSIP_CID=\${CALLERID(num)})`];
+  if (!cond) return lines;
+  return [
+    ...lines,
+    ` same => n,GotoIf($[${cond}]?outrec)`,
+    ` same => n,Goto(outstasis)`,
+    // Already recording (IVR snoop / earlier leg) — do not start a second MixMonitor.
+    ` same => n(outrec),GotoIf($["\${MONOSIP_FLOWREC}" = "1" | "\${MONOSIP_RECFILE}" != ""]?outstasis)`,
+    ` same => n,Set(MONOSIP_RECFILE=/data/recordings/\${UNIQUEID}-out.wav)`,
+    ` same => n,MixMonitor(/var/spool/asterisk/recording/\${UNIQUEID}-out.wav)`,
+    ` same => n,Set(CHANNEL(hangup_handler_push)=monosip-rec-hangup,s,1)`,
+    ` same => n(outstasis),NoOp(Outbound record ready)`,
+  ];
+}
+
 export function sipFromDomain(host: string): string {
   const h = host.trim().toLowerCase().replace(/\.$/, "");
   const ipv4 = /^\d{1,3}(\.\d{1,3}){3}$/;
@@ -1525,9 +1554,12 @@ async function writeAsteriskConfigNow(): Promise<void> {
     ...rgs.map((r) => r.number),
     ...flowRows.map((f) => f.extensionNumber ?? ""),
   ];
+  const outboundRecPrep = outboundRecordingPrepLines(exts);
+
   for (const em of emergencyDialplanNumbers(EMERGENCY, internalNumbers)) {
     extensionsConf.push(
       `exten => ${em},1,NoOp(Emergency ${em})`,
+      ...outboundRecPrep,
       ` same => n,Stasis(monosip-outbound,${em})`,
       ` same => n,Hangup()`,
       "",
@@ -1541,6 +1573,8 @@ async function writeAsteriskConfigNow(): Promise<void> {
     ` same => n,GotoIf($["\${MONOSIP_OUTBOUND_TRIED}" = "1"]?nostuck)`,
     " same => n,Set(MONOSIP_OUTBOUND_TRIED=1)",
     " same => n,Gosub(monosip-blacklist,s,1)",
+    // MixMonitor before Stasis → trunk continue (hangup handler registers the WAV).
+    ...outboundRecPrep,
     " same => n,Stasis(monosip-outbound,${EXTEN})",
     " same => n,Hangup()",
     " same => n(nostuck),Playback(ss-noservice)",
