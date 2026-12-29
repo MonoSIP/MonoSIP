@@ -92,8 +92,8 @@ function useBoxSize() {
   const ref = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
   useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
+    // The box div always renders, so the ref is set by the time layout effects run.
+    const el = ref.current as HTMLDivElement;
     const read = () => setSize({ w: el.offsetWidth, h: el.offsetHeight });
     read();
     const ro = new ResizeObserver(read);

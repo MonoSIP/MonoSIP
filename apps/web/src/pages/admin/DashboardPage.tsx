@@ -34,6 +34,8 @@ export function DashboardPage() {
   const [tv, setTv] = useState(false);
   const [wsNote, setWsNote] = useState("…");
   const [listenerExt, setListenerExt] = useState("100");
+  // Set once the admin picks a listener, so an explicit "100" is not replaced.
+  const [listenerPicked, setListenerPicked] = useState(false);
 
   const live = useQuery({
     queryKey: ["live"],
@@ -85,7 +87,8 @@ export function DashboardPage() {
 
   useEffect(() => {
     const online = (live.data?.extensions ?? [])
-      .filter((e) => e.state === "idle" || e.state === "busy" || e.state === "ringing")
+      // Presence words from the server: online / busy / dnd / offline.
+      .filter((e) => e.state === "online" || e.state === "busy")
       .map((e) => e.number);
     const registered = online[0] ?? extensions.data?.[0]?.number;
     if (!registered) return;
@@ -93,11 +96,11 @@ export function DashboardPage() {
     const stillOk =
       online.includes(listenerExt) ||
       (extensions.data ?? []).some((e) => e.number === listenerExt);
-    if (!stillOk || listenerExt === "100") {
+    if (!stillOk || (!listenerPicked && listenerExt === "100")) {
       const prefer = online.find((n) => n !== "101") ?? online[0] ?? registered;
       if (prefer) setListenerExt(prefer);
     }
-  }, [extensions.data, live.data?.extensions, listenerExt]);
+  }, [extensions.data, live.data?.extensions, listenerExt, listenerPicked]);
 
   async function spy(id: string, mode: "listen" | "whisper" | "barge") {
     try {
@@ -127,6 +130,7 @@ export function DashboardPage() {
   const presence = live.data?.extensions ?? [];
   const queues = live.data?.queues ?? [];
   const calls = live.data?.calls ?? [];
+  const extList = extensions.data ?? [];
 
   return (
     <div className={tv ? "fixed inset-0 z-50 overflow-auto bg-[var(--bg)] p-8" : ""}>
@@ -151,10 +155,13 @@ export function DashboardPage() {
               <SelectInput
                 aria-label={tr("Spy listener")}
                 value={listenerExt}
-                onValueChange={setListenerExt}
+                onValueChange={(next) => {
+                  setListenerPicked(true);
+                  setListenerExt(next);
+                }}
                 options={
-                  (extensions.data ?? []).length > 0
-                    ? (extensions.data ?? []).map((e) => ({
+                  extList.length > 0
+                    ? extList.map((e) => ({
                         value: e.number,
                         label: `${e.number} — ${e.name}`,
                       }))

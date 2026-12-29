@@ -37,7 +37,7 @@ export function MyRecordingsPage() {
     if (!playingId || !waveNode) return;
     setLoadError(null);
     setIsPlaying(false);
-    wsRef.current?.destroy();
+    // The previous player, if any, was destroyed by this effect's cleanup.
     const ws = WaveSurfer.create({
       container: waveNode,
       waveColor: "var(--border)",
@@ -109,7 +109,12 @@ export function MyRecordingsPage() {
       >
         <div ref={setWaveNode} className="min-h-16 w-full" />
       </Modal>
-      {list.isFetched && (list.data ?? []).length === 0 ? (
+      {list.isError ? (
+        // A failed request is not "no recordings": say it could not be loaded.
+        <p role="alert" className="text-sm text-[var(--text-muted)]">
+          {tr("Could not load recordings")}
+        </p>
+      ) : list.isSuccess && list.data.length === 0 ? (
         <div className="vm-empty" role="status">
           <span className="vm-empty-mark" aria-hidden="true">
             <FileAudio size={22} strokeWidth={2.25} />

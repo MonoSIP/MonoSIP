@@ -96,7 +96,10 @@ export function MySettingsPage() {
         /* ignore */
       }
       try {
-        await navigator.mediaDevices.getUserMedia({ audio: true });
+        // Only needed to unlock device labels; release the mic right away so the
+        // browser's recording indicator does not stay on while this page is open.
+        const probe = await navigator.mediaDevices.getUserMedia({ audio: true });
+        probe.getTracks().forEach((track) => track.stop());
         const all = await navigator.mediaDevices.enumerateDevices();
         const inDevs = all.filter((d) => d.kind === "audioinput");
         const outDevs = all.filter((d) => d.kind === "audiooutput");
@@ -119,18 +122,10 @@ export function MySettingsPage() {
   }, []);
 
   function saveDevices() {
-    // Only persist IDs that still exist (avoids NotFoundError on softphone)
-    const micOk = !micId || inputs.some((d) => d.deviceId === micId);
-    const spkOk = !speakerId || outputs.some((d) => d.deviceId === speakerId);
-    const ringOk = !ringId || outputs.some((d) => d.deviceId === ringId);
-    const next = {
-      mic: micOk ? micId : "",
-      speaker: spkOk ? speakerId : "",
-      ring: ringOk ? ringId : "",
-    };
-    if (!micOk) setMicId("");
-    if (!spkOk) setSpeakerId("");
-    if (!ringOk) setRingId("");
+    // Every ID here is already one of the listed devices (or "" for the default):
+    // the load effect drops saved IDs that vanished, and the selects only offer
+    // listed devices, so nothing stale can reach the softphone.
+    const next = { mic: micId, speaker: speakerId, ring: ringId };
     localStorage.setItem(DEVICE_KEY, JSON.stringify(next));
     void phoneState?.phone.loadPreferredDevices();
     toast.success(t("portal.devicesSaved"));
@@ -257,10 +252,8 @@ export function MySettingsPage() {
             type="button"
             pending={savePass.isPending}
             disabled={password.length < 8}
-            onClick={() => {
-              if (savePass.isPending || password.length < 8) return;
-              savePass.mutate();
-            }}
+            // disabled/pending above already block a short or in-flight save.
+            onClick={() => savePass.mutate()}
           >
             {t("common.save")}
           </Button>
@@ -274,9 +267,7 @@ export function MySettingsPage() {
                 ? "No answer"
                 : fwd.condition === "chanunavail"
                   ? "Unavailable"
-                  : fwd.condition === "busy"
-                    ? "Busy"
-                    : fwd.condition}
+                  : "Busy"}
             </div>
             <SelectField
               label="Destination"

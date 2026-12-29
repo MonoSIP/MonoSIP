@@ -4,6 +4,7 @@ import { ApiNodeSettings } from "./ApiNodeSettings";
 import type { FlowNodeData } from "./FlowNodes";
 import {
   DEFAULT_MENU_DIGITS,
+  SPEECH_VOICES,
   speechLangOptions,
   exitsForNode,
   menuDigits,
@@ -27,6 +28,20 @@ export type NodeSettingsContext = {
   flows: Named[];
   currentFlowId?: string;
 };
+
+/**
+ * Language change for a node that also has a voice. A built-in voice the new
+ * language cannot speak (EMA is Turkish-only) goes back to the system default,
+ * so an English prompt is not saved with a Turkish-only voice.
+ */
+function languagePatch(data: FlowNodeData, language: string): Partial<FlowNodeData> {
+  const voice = String(data.gender ?? data.voice ?? "default");
+  const known = SPEECH_VOICES.find((v) => v.value === voice);
+  if (known && !(known.langs as readonly string[]).includes(language)) {
+    return { language, gender: "default" };
+  }
+  return { language };
+}
 
 export function NodeSettings({
   data,
@@ -379,7 +394,7 @@ function SpeechSettings({
               aria-label={tr("Language")}
               value={String(data.language ?? "en")}
               options={speechLangOptions()}
-              onChange={(v) => patch({ language: v })}
+              onChange={(v) => patch(languagePatch(data, v))}
             />
           </Field>
           <Field label={tr("Voice")} hint={tr("System default = Admin → Settings → IVR TTS")}>
@@ -430,7 +445,7 @@ function MenuSettings({
               aria-label={tr("Language")}
               value={String(data.language ?? "en")}
               options={speechLangOptions()}
-              onChange={(v) => patch({ language: v })}
+              onChange={(v) => patch(languagePatch(data, v))}
             />
           </Field>
           <Field label={tr("Voice")} hint={tr("System default = Admin → Settings → IVR TTS")}>
@@ -560,7 +575,7 @@ function GetKeySettings({
               aria-label={tr("Language")}
               value={String(data.language ?? "en")}
               options={speechLangOptions()}
-              onChange={(v) => patch({ language: v })}
+              onChange={(v) => patch(languagePatch(data, v))}
             />
           </Field>
           <Field label={tr("Voice")} hint={tr("System default = Admin → Settings → IVR TTS")}>

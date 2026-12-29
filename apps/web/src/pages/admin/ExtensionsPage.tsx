@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -76,6 +76,11 @@ export function ExtensionsPage() {
   const [cli, setCli] = useState("");
   const [spendDaily, setSpendDaily] = useState("");
   const [spendMonthly, setSpendMonthly] = useState("");
+  // The spend-limit PUT replaces both limits; only send it when the stored
+  // values loaded or the admin typed new ones, so a failed load cannot clear them.
+  const [spendKnown, setSpendKnown] = useState(false);
+  // Id of the extension whose editor is open; late loads for another one are dropped.
+  const openingId = useRef<string | null>(null);
   // Passwords handed out by a CSV import. Shown once, then forgotten.
   const [importedCredentials, setImportedCredentials] = useState<
     Array<{ number: string; portalPassword: string }>
@@ -110,16 +115,19 @@ export function ExtensionsPage() {
   const toggleDnd = useMutation({
     mutationFn: (ext: Ext) => api.patch(`/api/v1/admin/extensions/${ext.id}`, { dnd: !ext.dnd }),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ["extensions"] }),
+    onError: (e: Error) => toast.error(e.message),
   });
 
   const remove = useMutation({
     mutationFn: (id: string) => api.delete(`/api/v1/admin/extensions/${id}`),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ["extensions"] }),
+    onError: (e: Error) => toast.error(e.message),
   });
 
   const saveEdit = useMutation({
-    mutationFn: async () => {
-      if (!edit) return;
+    // The open extension is passed in by the Save button, which only renders
+    // while one is being edited.
+    mutationFn: async (target: Ext) => {
       if (fwdRules.some((r) => r.destType === "external") && !mobileFwd) {
         throw new Error(
           tr("Enable Mobile forward OK before saving an external forward rule"),
@@ -146,16 +154,18 @@ export function ExtensionsPage() {
       // Enable Mobile forward OK before writing external rules; clear rules
       // before disabling it — both sides of the API gate.
       if (mobileFwd) {
-        await api.patch(`/api/v1/admin/extensions/${edit.id}`, patchBody);
-        await api.put(`/api/v1/admin/extensions/${edit.id}/forwarding`, fwdBody);
+        await api.patch(`/api/v1/admin/extensions/${target.id}`, patchBody);
+        await api.put(`/api/v1/admin/extensions/${target.id}/forwarding`, fwdBody);
       } else {
-        await api.put(`/api/v1/admin/extensions/${edit.id}/forwarding`, fwdBody);
-        await api.patch(`/api/v1/admin/extensions/${edit.id}`, patchBody);
+        await api.put(`/api/v1/admin/extensions/${target.id}/forwarding`, fwdBody);
+        await api.patch(`/api/v1/admin/extensions/${target.id}`, patchBody);
       }
-      await api.put(`/api/v1/admin/extensions/${edit.id}/spend-limit`, {
-        dailyLimitMinutes: spendDaily === "" ? null : Number(spendDaily),
-        monthlyLimitMinutes: spendMonthly === "" ? null : Number(spendMonthly),
-      });
+      if (spendKnown) {
+        await api.put(`/api/v1/admin/extensions/${target.id}/spend-limit`, {
+          dailyLimitMinutes: spendDaily === "" ? null : Number(spendDaily),
+          monthlyLimitMinutes: spendMonthly === "" ? null : Number(spendMonthly),
+        });
+      }
     },
     onSuccess: () => {
       toast.success(tr("Saved"));
@@ -166,6 +176,8 @@ export function ExtensionsPage() {
   });
 
   async function openEdit(ext: Ext) {
+    openingId.current = ext.id;
+    const stale = () => openingId.current !== ext.id;
     setEdit(ext);
     setEditPassword("");
     setEditName(ext.name);
@@ -185,11 +197,16 @@ export function ExtensionsPage() {
     setCli(ext.outboundCli ?? "");
     setSpendDaily("");
     setSpendMonthly("");
+    setSpendKnown(false);
+    // Rules from the previously opened extension must not survive a failed detail load.
+    setFwdRules([{ condition: "noanswer", destType: "voicemail", destId: "", ringSeconds: 20 }]);
     try {
       const spend = await api.get<{
         dailyLimitMinutes: number | null;
         monthlyLimitMinutes: number | null;
       }>(`/api/v1/admin/extensions/${ext.id}/spend-limit`);
+      if (stale()) return;
+      setSpendKnown(true);
       setSpendDaily(spend.dailyLimitMinutes != null ? String(spend.dailyLimitMinutes) : "");
       setSpendMonthly(spend.monthlyLimitMinutes != null ? String(spend.monthlyLimitMinutes) : "");
     } catch {
@@ -197,19 +214,20 @@ export function ExtensionsPage() {
     }
     try {
       const detail = await api.get<{
-        forwarding: Array<{ condition: string; destType: string; destId: string | null }>;
+        forwarding: Array<{ condition: string; destType: string; destId: string | null; ringSeconds?: number }>;
         callPermissions?: Ext["callPermissions"];
         mobileForwardAllowed?: boolean;
         recordingListenAllowed?: boolean;
         outboundCli?: string | null;
       }>(`/api/v1/admin/extensions/${ext.id}`);
+      if (stale()) return;
       if (detail.forwarding?.length) {
         setFwdRules(
           detail.forwarding.map((f) => ({
             condition: f.condition,
             destType: f.destType,
             destId: f.destId ?? "",
-            ringSeconds: 20,
+            ringSeconds: f.ringSeconds ?? 20,
           })),
         );
       } else {
@@ -235,6 +253,7 @@ export function ExtensionsPage() {
 
   async function exportCsv() {
     const res = await fetch("/api/v1/admin/extensions/export", { credentials: "include" });
+    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
     const text = await res.text();
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([text], { type: "text/csv" }));
@@ -502,7 +521,10 @@ export function ExtensionsPage() {
               type="number"
               min={0}
               value={spendDaily}
-              onChange={(e) => setSpendDaily(e.target.value)}
+              onChange={(e) => {
+                setSpendKnown(true);
+                setSpendDaily(e.target.value);
+              }}
               placeholder="—"
             />
             <TextField
@@ -510,7 +532,10 @@ export function ExtensionsPage() {
               type="number"
               min={0}
               value={spendMonthly}
-              onChange={(e) => setSpendMonthly(e.target.value)}
+              onChange={(e) => {
+                setSpendKnown(true);
+                setSpendMonthly(e.target.value);
+              }}
               placeholder="—"
             />
           </div>
@@ -605,7 +630,7 @@ export function ExtensionsPage() {
               variant="solid"
               type="button"
               onClick={() => {
-                if (!saveEdit.isPending) saveEdit.mutate();
+                if (!saveEdit.isPending) saveEdit.mutate(edit);
               }}
             >
               {t("common.save")}

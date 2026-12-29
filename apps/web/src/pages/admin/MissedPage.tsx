@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { List, PhoneMissed } from "lucide-react";
+import { toast } from "sonner";
 import { api } from "../../lib/api";
 import { Button, PageHeader, SectionCard } from "../../components/ui";
 import { tr } from "../../i18n";
@@ -23,6 +24,7 @@ export function MissedPage() {
     mutationFn: ({ id, status }: { id: string; status: "returned" | "ignored" | "pending" }) =>
       api.patch(`/api/v1/admin/missed-calls/${id}`, { status }),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ["missed"] }),
+    onError: (e: Error) => toast.error(e.message),
   });
 
   const rows = (list.data ?? []).filter((m) => {

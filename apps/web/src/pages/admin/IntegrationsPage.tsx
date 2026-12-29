@@ -327,6 +327,7 @@ export function IntegrationsPage() {
       setHookOpen(false);
       void qc.invalidateQueries({ queryKey: ["webhooks"] });
     },
+    onError: (e) => toast.error((e as Error).message),
   });
 
   return (
@@ -540,10 +541,14 @@ export function IntegrationsPage() {
             icon={Copy}
             label={tr("Copy embed")}
             onClick={() => {
-              void navigator.clipboard.writeText(
-                `<script src="${window.location.origin}/widget.js" data-widget="${widgetView.publicKey}" async></script>`,
-              );
-              toast.success(tr("Embed code copied"));
+              void navigator.clipboard
+                .writeText(
+                  `<script src="${window.location.origin}/widget.js" data-widget="${widgetView.publicKey}" async></script>`,
+                )
+                .then(
+                  () => toast.success(tr("Embed code copied")),
+                  () => toast.error(tr("Copy failed")),
+                );
             }}
           />
         </Modal>

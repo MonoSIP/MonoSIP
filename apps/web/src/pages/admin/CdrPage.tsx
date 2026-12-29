@@ -79,6 +79,7 @@ export function CdrPage() {
     placeholderData: (prev) => prev,
   });
   const rows = list.data?.items ?? [];
+  const total = list.data?.total ?? 0;
   const filterChange = <T,>(set: (v: T) => void) => (v: T) => {
     set(v);
     setPage(1);
@@ -271,11 +272,11 @@ export function CdrPage() {
             )}
           </tbody>
         </table>
-        {(list.data?.total ?? 0) > 0 ? (
+        {total > 0 ? (
           <Pagination
             page={page}
             pageSize={pageSize}
-            total={list.data?.total ?? 0}
+            total={total}
             onPage={(p) => {
               setPage(p);
               setTimelineId(null);

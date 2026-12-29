@@ -32,6 +32,20 @@ function toggleCode(list: string[], code: string): string[] {
   return list.includes(c) ? list.filter((x) => x !== c) : [...list, c];
 }
 
+const KNOWN_CODES = new Set(DIAL_COUNTRIES.map((c) => c.code));
+
+/**
+ * The common countries plus any selected code outside that list (typed in the
+ * extra-ISO field or loaded from settings), so every active code has a chip
+ * that shows it is on and lets the admin turn it off again.
+ */
+function countryChips(selected: string[]): Array<{ code: string; label: string }> {
+  return [
+    ...DIAL_COUNTRIES,
+    ...selected.filter((c) => !KNOWN_CODES.has(c)).map((code) => ({ code, label: "" })),
+  ];
+}
+
 type Trunk = {
   id: string;
   name: string;
@@ -129,9 +143,10 @@ function formPayload(form: TrunkForm, forCreate: boolean) {
     username: form.authType === "userpass" ? form.username.trim() || null : null,
     callerId: (() => {
       const raw = form.callerId.trim();
-      if (!raw) return null;
-      const parsed = parseCallerId(raw);
-      return parsed ? formatCallerId(parsed) || null : raw;
+      // The submit handler refuses a caller ID that does not parse, so a
+      // non-empty value here always parses, and formats to a non-empty string.
+      const parsed = raw ? parseCallerId(raw) : null;
+      return parsed ? formatCallerId(parsed) : null;
     })(),
     fromDomain: form.fromDomain.trim() || null,
     outboundProxy: form.outboundProxy.trim() || null,
@@ -550,7 +565,7 @@ export function TrunksPage() {
             <div className="text-sm font-medium">{t("trunks.allowedCountries")}</div>
             <p className="text-xs text-[var(--text-muted)]">{t("trunks.allowedCountriesHint")}</p>
             <div className="flex flex-wrap gap-1.5">
-              {DIAL_COUNTRIES.map((c) => {
+              {countryChips(allowedCountries).map((c) => {
                 const on = allowedCountries.includes(c.code);
                 return (
                   <Button
@@ -595,7 +610,7 @@ export function TrunksPage() {
           <div className="text-sm font-medium">{t("trunks.blockedCountries")}</div>
           <p className="text-xs text-[var(--text-muted)]">{t("trunks.blockedCountriesHint")}</p>
           <div className="flex flex-wrap gap-1.5">
-            {DIAL_COUNTRIES.map((c) => {
+            {countryChips(blockedCountries).map((c) => {
               const on = blockedCountries.includes(c.code);
               return (
                 <Button

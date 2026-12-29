@@ -96,10 +96,8 @@ export function FlowsPage() {
                       label={t("common.delete")}
                       danger
                       pending={remove.isPending && remove.variables === f.id}
-                      onClick={() => {
-                        if (remove.isPending && remove.variables === f.id) return;
-                        remove.mutate(f.id);
-                      }}
+                      // `pending` disables the button, so a repeat click cannot fire.
+                      onClick={() => remove.mutate(f.id)}
                     />
                   </div>
                 </td>

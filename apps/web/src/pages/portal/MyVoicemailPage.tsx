@@ -127,11 +127,12 @@ function MessageRow({
   }, [row.read]);
 
   useEffect(() => {
-    if (!waveRef.current) return;
+    // The wave div always renders, so its ref is attached before this effect.
+    const container = waveRef.current!;
     const styles = getComputedStyle(document.documentElement);
     const green = styles.getPropertyValue("--success").trim() || "#047857";
     const ws = WaveSurfer.create({
-      container: waveRef.current,
+      container,
       waveColor: green,
       progressColor: green,
       cursorColor: styles.getPropertyValue("--foreground").trim() || green,
@@ -141,13 +142,13 @@ function MessageRow({
       fetchParams: { credentials: "include" },
     });
     wsRef.current = ws;
-    players.current?.add(ws);
+    players.current.add(ws);
     ws.on("ready", () => {
       if (!ws.getDuration() || ws.getDuration() < 0.05) toast.error(t("portal.recordingMissing"));
     });
     ws.on("click", () => {
       if (ws.isPlaying()) return;
-      for (const other of players.current ?? []) {
+      for (const other of players.current) {
         if (other !== ws && other.isPlaying()) other.pause();
       }
       void ws.play().catch(() => toast.error(t("portal.playbackFailed")));
@@ -165,16 +166,17 @@ function MessageRow({
       toast.error(t("portal.playbackFailed"));
     });
     return () => {
-      players.current?.delete(ws);
+      players.current.delete(ws);
       ws.destroy();
       wsRef.current = null;
     };
   }, [row.id, t, players]);
 
+  // wsRef is set by the effect above for as long as the row is mounted, and
+  // only mounted rows receive clicks.
   function playFromStart() {
-    const ws = wsRef.current;
-    if (!ws) return;
-    for (const other of players.current ?? []) {
+    const ws = wsRef.current!;
+    for (const other of players.current) {
       if (other !== ws && other.isPlaying()) other.pause();
     }
     ws.setTime(0);
@@ -205,8 +207,7 @@ function MessageRow({
           icon={playing ? Pause : Play}
           label={playing ? t("portal.pause") : t("portal.play")}
           onClick={() => {
-            const ws = wsRef.current;
-            if (!ws) return;
+            const ws = wsRef.current!;
             if (ws.isPlaying()) {
               ws.pause();
               return;
@@ -220,8 +221,8 @@ function MessageRow({
           label={confirming ? t("portal.confirmDelete") : t("portal.delete")}
           danger={confirming}
           pending={deleting}
+          // pending disables the button; actions.run also drops a repeat.
           onClick={() => {
-            if (deleting) return;
             if (confirming) onDelete();
             else onAskDelete();
           }}

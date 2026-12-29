@@ -108,6 +108,7 @@
   "Copy failed": "Kopyalanamadı",
   "Copy provisioning URL": "Yapılandırma URL'sini kopyala",
   "Could not load the access log": "Erişim kaydı yüklenemedi",
+  "Could not load recordings": "Kayıtlar yüklenemedi",
   "Could not load audio (auth or file missing)": "Ses yüklenemedi (yetki yok veya dosya eksik)",
   "Could not load recording": "Kayıt yüklenemedi",
   "Count": "Adet",
@@ -603,5 +604,6 @@
   "Number": "Numara",
   "Caller or called number": "Arayan veya aranan numara",
   "No recordings match these filters.": "Bu filtrelere uyan kayıt yok.",
-  "No recordings yet.": "Henüz kayıt yok."
+  "No recordings yet.": "Henüz kayıt yok.",
+  "Could not load the flow": "Akış yüklenemedi"
 }

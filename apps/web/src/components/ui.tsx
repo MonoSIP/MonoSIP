@@ -27,6 +27,7 @@ import {
   type AnchorHTMLAttributes,
   type ButtonHTMLAttributes,
   type ComponentProps,
+  type FocusEventHandler,
   type InputHTMLAttributes,
   type ReactElement,
   type ReactNode,
@@ -315,7 +316,9 @@ export function SelectInput({
   return (
     <InTheme>
     <ThemesSelect.Root
-      value={known ? encoded : undefined}
+      // Stay controlled for an unknown value: "" shows the placeholder. undefined
+      // flipped Radix to uncontrolled, and re-picking the last option did nothing.
+      value={known ? encoded : ""}
       onValueChange={(next) => onValueChange(next === EMPTY_OPTION ? "" : next)}
       disabled={disabled}
       required={required}
@@ -414,6 +417,29 @@ export function TextAreaField({ label, icon: Icon, hint, className, id, ...props
 }
 
 /** Compact icon-only control for table / list actions */
+/**
+ * Icon tooltips open on focus only when the user tabbed there. A dialog that
+ * auto-focuses its first icon button otherwise opens the tooltip, and the first
+ * Escape closes only the tooltip instead of the dialog.
+ */
+let focusFromTab = false;
+if (typeof document !== "undefined") {
+  document.addEventListener("keydown", (e) => {
+    focusFromTab = e.key === "Tab";
+  }, true);
+  document.addEventListener("pointerdown", () => {
+    focusFromTab = false;
+  }, true);
+}
+
+function tooltipFocusGuard<E extends Element>(onFocus?: FocusEventHandler<E>): FocusEventHandler<E> {
+  return (event) => {
+    onFocus?.(event);
+    // Radix skips opening the tooltip for a prevented focus event.
+    if (!focusFromTab) event.preventDefault();
+  };
+}
+
 export function IconBtn({
   icon: Icon,
   label,
@@ -443,6 +469,7 @@ export function IconBtn({
         className={className}
         disabled={disabled || pending}
         {...props}
+        onFocus={tooltipFocusGuard(props.onFocus)}
       >
         <Icon size={16} strokeWidth={2.25} />
       </IconButton>
@@ -464,7 +491,7 @@ export function IconLink({
     <InTheme>
     <Tooltip content={label}>
       <IconButton asChild variant="soft" className={className} aria-label={label}>
-        <a {...props}>
+        <a {...props} onFocus={tooltipFocusGuard(props.onFocus)}>
           <Icon size={16} strokeWidth={2.25} />
         </a>
       </IconButton>
@@ -596,12 +623,21 @@ export function Segmented<T extends string>({
     <InTheme>
     <SegmentedControl.Root
       value={value}
-      onValueChange={(next) => onValueChange(next as T)}
+      onValueChange={(next) => {
+        // Radix Themes forces every SegmentedControl.Item to disabled={false}, so a
+        // disabled option must be refused here or it is still selectable.
+        if (options.some((o) => o.value === next && !o.disabled)) onValueChange(next as T);
+      }}
       className={className}
       aria-label={ariaLabel}
     >
       {options.map((option) => (
-        <SegmentedControl.Item key={option.value} value={option.value}>
+        <SegmentedControl.Item
+          key={option.value}
+          value={option.value}
+          aria-disabled={option.disabled || undefined}
+          data-disabled={option.disabled || undefined}
+        >
           {option.label}
         </SegmentedControl.Item>
       ))}

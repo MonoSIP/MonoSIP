@@ -51,6 +51,7 @@ export function DevicesPage() {
       setFormOpen(false);
       void qc.invalidateQueries({ queryKey: ["devices"] });
     },
+    onError: (e: Error) => toast.error(e.message),
   });
 
   async function showQr(id: string) {
@@ -156,8 +157,14 @@ export function DevicesPage() {
                 icon={Copy}
                 label={tr("Copy provisioning URL")}
                 onClick={() => {
-                  void navigator.clipboard.writeText(provisionUrl);
-                  toast.success(tr("Provisioning URL copied"));
+                  // navigator.clipboard is undefined outside secure contexts (plain
+                  // HTTP on a LAN PBX), so route the missing API into the failure toast.
+                  void Promise.resolve()
+                    .then(() => navigator.clipboard.writeText(provisionUrl))
+                    .then(
+                      () => toast.success(tr("Provisioning URL copied")),
+                      () => toast.error(tr("Copy failed")),
+                    );
                 }}
               />
             </div>

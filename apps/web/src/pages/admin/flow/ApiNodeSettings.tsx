@@ -138,11 +138,16 @@ export function ApiNodeSettings({
 }) {
   const method = String(data.method ?? "GET").toUpperCase();
   const needsBody = method === "POST" || method === "PUT" || method === "PATCH";
-  const headerRows = useMemo(() => headersToRows(data.headers), [data.headers]);
+  // Rows being edited live here so a blank row (just added, or a key being retyped)
+  // stays on screen; only filled rows are written to the node.
+  const [headerDraft, setHeaderDraft] = useState<HeaderRow[] | null>(null);
+  const [mappingDraft, setMappingDraft] = useState<Mapping[] | null>(null);
+  const headerRows = useMemo(() => headerDraft ?? headersToRows(data.headers), [headerDraft, data.headers]);
   const mappings = useMemo(() => {
+    if (mappingDraft) return mappingDraft;
     const m = mappingsFromData(data.mappings);
     return m.length ? m : [{ path: "", var: "" }];
-  }, [data.mappings]);
+  }, [mappingDraft, data.mappings]);
 
   const [testing, setTesting] = useState(false);
   const testingLock = useRef(false);
@@ -151,10 +156,12 @@ export function ApiNodeSettings({
   const [mappedPreview, setMappedPreview] = useState<Record<string, string> | null>(null);
 
   function setHeaders(rows: HeaderRow[]) {
+    setHeaderDraft(rows.length ? rows : [{ key: "", value: "" }]);
     patch({ headers: rowsToHeaders(rows) });
   }
 
   function setMappings(rows: Mapping[]) {
+    setMappingDraft(rows.length ? rows : [{ path: "", var: "" }]);
     patch({ mappings: rows.filter((m) => m.path.trim() || m.var.trim()) });
   }
 

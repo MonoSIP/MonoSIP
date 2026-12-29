@@ -45,6 +45,7 @@ export function RingGroupsPage() {
       void qc.invalidateQueries({ queryKey: ["ring-groups"] });
       toast.success(tr("Created"));
     },
+    onError: (e: Error) => toast.error(e.message),
   });
 
   const save = useMutation({
@@ -55,6 +56,7 @@ export function RingGroupsPage() {
       void qc.invalidateQueries({ queryKey: ["ring-groups"] });
       toast.success(tr("Saved"));
     },
+    onError: (e: Error) => toast.error(e.message),
   });
 
   function reset() {

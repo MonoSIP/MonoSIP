@@ -82,7 +82,9 @@ export function DestPicker({ destType, destId, onChange, className }: Props) {
         label={tr("Type")}
         icon={Route}
         value={destType}
-        onValueChange={(next) => onChange(next, next === "hangup" ? null : destId)}
+        // A target only means something for its own type: an extension number kept
+        // after switching to External or Queue would be saved as the new target.
+        onValueChange={(next) => onChange(next, next === destType && next !== "hangup" ? destId : null)}
         options={DEST_TYPES.map((d) => ({ value: d.value, label: tr(d.label) }))}
       />
       {needsId && useSelect && (

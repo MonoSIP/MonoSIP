@@ -141,10 +141,7 @@ export function PhonePage() {
         return;
       }
       const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA") {
-        if (e.key === "Escape") setDigits("");
-        return;
-      }
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
       if (/^[0-9*#]$/.test(e.key)) {
         e.preventDefault();
         press(e.key);
@@ -184,8 +181,9 @@ export function PhonePage() {
   const avatarLabel = shownPeer ? (shownPeer.length <= 4 ? shownPeer : shownPeer.slice(-2)) : "?";
 
   const [dndBusy, setDndBusy] = useState(false);
+  // No busy check here: the button is disabled while dndBusy is set, and a
+  // stale closure could not see the flag anyway.
   async function toggleDnd() {
-    if (dndBusy) return;
     const next = !dnd;
     setDndBusy(true);
     try {
@@ -302,7 +300,10 @@ export function PhonePage() {
     setMuted(!muted);
   }, { on: muted });
   const holdAct = act(t("portal.hold"), held ? <Play size={18} /> : <Pause size={18} />, () => {
-    void phone.setHold(!held).then(() => setHeld(!held));
+    void phone
+      .setHold(!held)
+      .then(() => setHeld(!held))
+      .catch((e) => toast.error((e as Error).message));
   }, { on: held });
   const xferAct = act(t("portal.transfer"), <ArrowRightLeft size={18} />, () => setXferOpen((v) => !v), { on: xferOpen });
 
@@ -392,6 +393,10 @@ export function PhonePage() {
                     if (e.key === "Escape") {
                       e.preventDefault();
                       clearDigits();
+                    } else if (e.key === "Enter" && status === "registered" && digits) {
+                      // The window shortcut skips inputs, so Enter in the number field dials here.
+                      e.preventDefault();
+                      void phone.dial(digits, domain).catch((err) => toast.error(String(err)));
                     }
                   }}
                   placeholder={t("portal.enterNumber")}

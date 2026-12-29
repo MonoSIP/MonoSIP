@@ -88,6 +88,8 @@ function toRfNodes(raw: Array<Record<string, unknown>>): Node<FlowNodeData>[] {
       id: String(n.id),
       type,
       position: (n.position as { x: number; y: number }) ?? { x: 0, y: 0 },
+      // Every flow needs its entry point: keep keyboard delete (Backspace) off it too.
+      ...(type === "start" ? { deletable: false } : {}),
       data: {
         ...data,
         flowType: type,
@@ -115,6 +117,7 @@ export function FlowDesignerPage() {
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<FlowNodeData>>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
   const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   /** Node whose settings modal is open (pencil / add) — not the same as RF selection. */
   const [editingId, setEditingId] = useState<string | null>(null);
   const [simSteps, setSimSteps] = useState<string[]>([]);
@@ -130,6 +133,12 @@ export function FlowDesignerPage() {
   const [extensionNumber, setExtensionNumber] = useState("");
   const [mobileView, setMobileView] = useState(false);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  /**
+   * Remounts the rollback picker after each choice. Its value "" is not an option,
+   * so the select runs uncontrolled and would keep the last pick: choosing the same
+   * version again (e.g. a retry after a failed rollback) would then do nothing.
+   */
+  const [rollbackPick, setRollbackPick] = useState(0);
   const server = usePendingAction();
   const flowBusy = server.isPending("flow");
   const flowRef = useRef<{ getViewport: () => { x: number; y: number; zoom: number } } | null>(null);
@@ -182,7 +191,11 @@ export function FlowDesignerPage() {
         setEdges(toRfEdges(f.draftJson.edges ?? []));
         setLoaded(true);
       })
-      .catch((e) => toast.error(String(e)));
+      .catch((e) => {
+        // Without this the page would sit on "Loading…" forever after the toast.
+        setLoadError(e instanceof Error ? e.message : String(e));
+        toast.error(String(e));
+      });
     void api
       .get<Array<{ id: string; version: number; publishedAt: string }>>(`/api/v1/admin/flows/${id}/versions`)
       .then(setVersions)
@@ -249,7 +262,11 @@ export function FlowDesignerPage() {
             markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16 },
             style: { stroke: "var(--accent)", strokeWidth: 1.5 },
           },
-          eds,
+          // One exit leads to one place: the runtime follows only the first edge
+          // of a handle, so a new link from the same exit replaces the old one.
+          eds.filter(
+            (e) => !(e.source === c.source && (e.sourceHandle ?? null) === (c.sourceHandle ?? null)),
+          ),
         ),
       ),
     [setEdges],
@@ -259,12 +276,12 @@ export function FlowDesignerPage() {
     setEditingId(nodeId);
   }, []);
 
-  async function save() {
-    if (!id) return;
+  /** Writes name, extension and draft; false when the form was not valid enough to save. */
+  async function save(): Promise<boolean> {
     const num = extensionNumber.trim();
     if (num && !/^\d{2,8}$/.test(num)) {
       toast.error(tr("Extension must be 2–8 digits"));
-      return;
+      return false;
     }
     await api.patch(`/api/v1/admin/flows/${id}`, {
       name: flowName || undefined,
@@ -291,6 +308,7 @@ export function FlowDesignerPage() {
       variables: ["caller", "did", "time"],
     });
     toast.success(num ? `Saved — dial ${num} from softphone` : "Saved");
+    return true;
   }
 
   async function validate() {
@@ -300,7 +318,8 @@ export function FlowDesignerPage() {
   }
 
   async function publish() {
-    await save();
+    // Publishing after a refused save would ship the previous draft.
+    if (!(await save())) return;
     const r = await api.post<{ version: number }>(`/api/v1/admin/flows/${id}/publish`);
     toast.success(tr("Published v{{v0}}", { v0: r.version }));
     const vers = await api.get<Array<{ id: string; version: number; publishedAt: string }>>(
@@ -371,8 +390,8 @@ export function FlowDesignerPage() {
     setEditingId(nid);
   }
 
+  /** Only reachable from the open settings modal, so `editingId` is set. */
   function patchSelected(patch: Partial<FlowNodeData>) {
-    if (!editingId) return;
     const sid = editingId;
     setNodes((ns) =>
       ns.map((n) => (n.id === sid ? { ...n, data: { ...n.data, ...patch } } : n)),
@@ -408,13 +427,12 @@ export function FlowDesignerPage() {
 
   const requestDeleteNode = useCallback((nodeId: string) => {
     const n = nodes.find((x) => x.id === nodeId);
-    if (!n || n.data.flowType === "start" || n.type === "start") return;
+    if (!n || n.data.flowType === "start") return;
     setPendingDeleteId(nodeId);
   }, [nodes]);
 
-  function confirmDeleteNode() {
-    if (!pendingDeleteId) return;
-    const idToRemove = pendingDeleteId;
+  /** Only reachable from the open confirm modal, so `pendingDeleteId` is set. */
+  function confirmDeleteNode(idToRemove: string) {
     setPendingDeleteId(null);
     setNodes((ns) => ns.filter((n) => n.id !== idToRemove));
     setEdges((es) => es.filter((e) => e.source !== idToRemove && e.target !== idToRemove));
@@ -438,6 +456,13 @@ export function FlowDesignerPage() {
     return () => window.removeEventListener("keydown", onKey);
   }, [editingId, pendingDeleteId]);
 
+  if (loadError) {
+    return (
+      <div className="p-4" role="alert">
+        {tr("Could not load the flow")}: {loadError}
+      </div>
+    );
+  }
   if (!loaded) return <div className="p-4">{t("common.loading")}</div>;
 
   return (
@@ -508,7 +533,6 @@ export function FlowDesignerPage() {
           pending={flowBusy}
           onClick={() =>
             void server.run("flow", async () => {
-              if (!id) return;
               try {
                 const data = await api.get<{
                   name: string;
@@ -540,7 +564,7 @@ export function FlowDesignerPage() {
             onChange={(e) => {
               const file = e.target.files?.[0];
               e.target.value = "";
-              if (!file || !id) return;
+              if (!file) return;
               void server.run("flow", () =>
                 file
                   .text()
@@ -565,17 +589,17 @@ export function FlowDesignerPage() {
         </Button>
         {versions[0] && (
           <SelectInput
+            key={rollbackPick}
             className="w-auto max-w-[12rem]"
             aria-label={tr("Rollback…")}
             placeholder={tr("Rollback…")}
             value=""
             disabled={flowBusy}
             onValueChange={(vid) => {
-              if (vid) {
-                void server.run("flow", () =>
-                  rollback(vid).catch((err) => toast.error((err as Error).message)),
-                );
-              }
+              setRollbackPick((n) => n + 1);
+              void server.run("flow", () =>
+                rollback(vid).catch((err) => toast.error((err as Error).message)),
+              );
             }}
             options={versions.map((v) => ({ value: v.id, label: `v${v.version}` }))}
           />
@@ -775,7 +799,7 @@ export function FlowDesignerPage() {
               <Button type="button" onClick={() => setPendingDeleteId(null)}>
                 {t("common.cancel")}
               </Button>
-              <Button variant="solid" color="red" type="button" onClick={() => confirmDeleteNode()}>
+              <Button variant="solid" color="red" type="button" onClick={() => confirmDeleteNode(pendingDeleteId)}>
                 {t("common.delete")}
               </Button>
             </>

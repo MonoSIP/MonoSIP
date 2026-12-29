@@ -4,6 +4,8 @@ import { api } from "./lib/api";
 import { useStore } from "./store";
 import { Spinner } from "./components/motion";
 
+const CHUNK_RELOAD_WINDOW_MS = 10_000;
+
 function lazyNamed<M extends Record<string, unknown>>(loader: () => Promise<M>, exportName: keyof M & string) {
   return lazy(async () => {
     let mod: M;
@@ -11,15 +13,17 @@ function lazyNamed<M extends Record<string, unknown>>(loader: () => Promise<M>, 
       mod = await loader();
     } catch (err) {
       // After a redeploy the old chunk hashes are gone: reload once to pick up the new build.
+      // The marker is a time, not a flag cleared by the next good chunk: the layout chunk
+      // loading fine used to clear it, so a page chunk that kept failing reloaded forever.
       const key = "monosip:chunk-reload";
-      if (!sessionStorage.getItem(key)) {
-        sessionStorage.setItem(key, "1");
+      const last = Number(sessionStorage.getItem(key)) || 0;
+      if (Date.now() - last > CHUNK_RELOAD_WINDOW_MS) {
+        sessionStorage.setItem(key, String(Date.now()));
         window.location.reload();
         return new Promise<never>(() => {});
       }
       throw err;
     }
-    sessionStorage.removeItem("monosip:chunk-reload");
     return { default: mod[exportName] as React.ComponentType };
   });
 }

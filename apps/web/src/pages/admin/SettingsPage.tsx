@@ -346,7 +346,7 @@ export function SettingsPage() {
       void qc.invalidateQueries({ queryKey: ["security-status"] });
       void qc.invalidateQueries({ queryKey: ["ssl-status"] });
       void qc.invalidateQueries({ queryKey: ["external-ip"] });
-    },
+    },    onError: (e: Error) => toast.error(e.message),
   });
 
   const emailChanged =
@@ -373,7 +373,7 @@ export function SettingsPage() {
 
   const reload = useMutation({
     mutationFn: () => api.post<{ ok: boolean }>("/api/v1/admin/system/reload"),
-    onSuccess: (r) => toast.success(r.ok ? tr("Reloaded") : tr("Config written (Asterisk offline)")),
+    onSuccess: (r) => toast.success(r.ok ? tr("Reloaded") : tr("Config written (Asterisk offline)")),    onError: (e: Error) => toast.error(e.message),
   });
 
   async function setupTotp() {
@@ -413,6 +413,7 @@ export function SettingsPage() {
 
   async function downloadBackup() {
     const res = await fetch("/api/v1/admin/backups", { credentials: "include" });
+    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
     const blob = await res.blob();
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
@@ -937,7 +938,8 @@ export function SettingsPage() {
                         .then(() => {
                           toast.success(tr("Unbanned"));
                           void qc.invalidateQueries({ queryKey: ["security-bans"] });
-                        });
+                        })
+                        .catch((e) => toast.error(String(e)));
                     }}
                   >
                     {tr("Remove")}

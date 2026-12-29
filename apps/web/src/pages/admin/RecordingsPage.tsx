@@ -58,11 +58,13 @@ export function RecordingsPage() {
     placeholderData: (prev) => prev,
   });
   const rows = list.data?.items ?? [];
+  const total = list.data?.total ?? 0;
   // A recording opened from the call log (?id=) may be on another page.
+  // Wait for the first page so a row already listed is not fetched twice.
   const single = useQuery({
     queryKey: ["recording", playingId],
     queryFn: () => api.get<Rec>(`/api/v1/admin/recordings/${playingId}`),
-    enabled: !!playingId && !rows.some((r) => r.id === playingId),
+    enabled: !!playingId && !list.isLoading && !rows.some((r) => r.id === playingId),
     retry: false,
   });
   const playing = rows.find((r) => r.id === playingId) ?? single.data ?? null;
@@ -82,7 +84,7 @@ export function RecordingsPage() {
     setLoadError(null);
     setCanPlay(false);
     setIsPlaying(false);
-    wsRef.current?.destroy();
+    // The previous run's cleanup already destroyed its player and cleared wsRef.
     const ws = WaveSurfer.create({
       container: waveNode,
       waveColor: "var(--border)",
@@ -112,6 +114,10 @@ export function RecordingsPage() {
     return () => {
       ws.destroy();
       wsRef.current = null;
+      // Reset now, not on the next open: otherwise a reopened player renders
+      // one frame with Play enabled before its waveform has loaded.
+      setCanPlay(false);
+      setIsPlaying(false);
     };
   }, [playingId, waveNode]);
 
@@ -278,11 +284,11 @@ export function RecordingsPage() {
               )}
             </tbody>
           </table>
-        {(list.data?.total ?? 0) > 0 ? (
+        {total > 0 ? (
           <Pagination
             page={page}
             pageSize={pageSize}
-            total={list.data?.total ?? 0}
+            total={total}
             onPage={setPage}
             onPageSize={(n) => {
               setPageSize(n);

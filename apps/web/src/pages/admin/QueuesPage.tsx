@@ -111,6 +111,7 @@ export function QueuesPage() {
       void qc.invalidateQueries({ queryKey: ["queues"] });
       toast.success(tr("Queue created"));
     },
+    onError: (e: Error) => toast.error(e.message),
   });
 
   const saveEdit = useMutation({
@@ -120,6 +121,7 @@ export function QueuesPage() {
       void qc.invalidateQueries({ queryKey: ["queues"] });
       toast.success(tr("Queue updated"));
     },
+    onError: (e: Error) => toast.error(e.message),
   });
 
   const remove = useMutation({
@@ -384,7 +386,9 @@ export function QueuesPage() {
             onValueChange={(next) => {
               const lang = next as "" | "tr" | "en";
               setLanguage(lang);
-              if (lang && voice && !voiceOptions(lang).some((v) => v.value === voice)) setVoice("");
+              if (lang && voice && !voiceOptions(lang, { includeDefault: false }).some((v) => v.value === voice)) {
+                setVoice("");
+              }
             }}
             options={[
               { value: "", label: tr("System default") },
@@ -400,7 +404,8 @@ export function QueuesPage() {
             options={[
               { value: "", label: tr("Default") },
               ...(language
-                ? voiceOptions(language)
+                ? // "" already is the default; voiceOptions' own "default" entry would duplicate it.
+                  voiceOptions(language, { includeDefault: false })
                 : SPEECH_VOICES.map((v) => ({ value: v.value, label: tr(v.label) }))),
             ]}
           />

@@ -6,9 +6,10 @@ export function AmbientBackground() {
   const field = useRef<SVGGElement>(null);
 
   useEffect(() => {
-    const node = root.current;
-    const group = field.current;
-    if (!node || !group) return;
+    // Both refs sit on host elements that always render, so React has attached
+    // them before this effect runs.
+    const node = root.current!;
+    const group = field.current!;
     const media = window.matchMedia?.bind(window);
     if (!media) return;
     const reduce = media("(prefers-reduced-motion: reduce)");

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { type UIEvent, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import {
@@ -15,15 +15,21 @@ import { api } from "../../lib/api";
 import { Button, PageHeader, SectionCard, TextField } from "../../components/ui";
 import { LiveDot } from "../../components/motion";
 import { tr } from "../../i18n";
+import { pbxLocalToIso } from "../../lib/datetime";
 
 export function ReportsPage() {
   const { t } = useTranslation();
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const rangeQs = () => {
+    // PBX wall-clock like every other time filter (CDR, recordings); the
+    // browser zone may differ. A malformed value is dropped instead of
+    // throwing RangeError out of every report query.
     const q = new URLSearchParams();
-    if (from) q.set("from", new Date(from).toISOString());
-    if (to) q.set("to", new Date(to).toISOString());
+    const fromIso = from ? pbxLocalToIso(from) : null;
+    const toIso = to ? pbxLocalToIso(to) : null;
+    if (fromIso) q.set("from", fromIso);
+    if (toIso) q.set("to", toIso);
     const s = q.toString();
     return s ? `?${s}` : "";
   };
@@ -75,6 +81,9 @@ export function ReportsPage() {
         `/api/v1/admin/reports/quality${rangeQs()}`,
       ),
   });
+  const qualityTotal = quality.data?.total ?? 0;
+  const queueRows = (byQueue.data ?? []).filter((r) => r.queue);
+  const ivrHangups = ivr.data?.hangups ?? [];
 
   return (
     <div className="space-y-6">
@@ -122,7 +131,7 @@ export function ReportsPage() {
       </SectionCard>
       <SectionCard title={tr("Voice quality")} icon={Gauge} tone="blue">
         <div className="grid gap-4 sm:grid-cols-4">
-          {(quality.data?.total ?? 0) === 0 ? (
+          {qualityTotal === 0 ? (
             <p className="col-span-full text-sm text-[var(--text-muted)]">
               {tr("Voice quality (MOS/jitter/loss) has no samples yet — make answered calls so dialplan can post RTP QoS this lab build.")}
             </p>
@@ -131,7 +140,7 @@ export function ReportsPage() {
               ["MOS avg", (quality.data?.avgMos ?? 0).toFixed(2)],
               ["Jitter avg", (quality.data?.avgJitter ?? 0).toFixed(1)],
               ["Loss %", (quality.data?.avgLoss ?? 0).toFixed(2)],
-              ["Quality samples", quality.data?.total ?? 0],
+              ["Quality samples", qualityTotal],
             ].map(([label, value]) => (
               <div key={String(label)} className="rounded-lg border border-[var(--border)] bg-[var(--bg-soft)] p-4">
                 <div className="text-sm text-[var(--text-muted)]">{tr(String(label))}</div>
@@ -153,22 +162,20 @@ export function ReportsPage() {
             </tr>
           </thead>
           <tbody>
-            {(byQueue.data ?? []).filter((r) => r.queue).length === 0 ? (
+            {queueRows.length === 0 ? (
               <tr>
                 <td colSpan={5}>—</td>
               </tr>
             ) : (
-              (byQueue.data ?? [])
-                .filter((r) => r.queue)
-                .map((r) => (
-                  <tr key={String(r.queue)}>
-                    <td className="col-grow font-mono">{r.queue}</td>
-                    <td className="col-num">{r.total}</td>
-                    <td className="col-num">{r.answered ?? "—"}</td>
-                    <td className="col-num">{r.abandoned ?? "—"}</td>
-                    <td className="col-num">{r.avgWait}s</td>
-                  </tr>
-                ))
+              queueRows.map((r) => (
+                <tr key={String(r.queue)}>
+                  <td className="col-grow font-mono">{r.queue}</td>
+                  <td className="col-num">{r.total}</td>
+                  <td className="col-num">{r.answered ?? "—"}</td>
+                  <td className="col-num">{r.abandoned ?? "—"}</td>
+                  <td className="col-num">{r.avgWait}s</td>
+                </tr>
+              ))
             )}
           </tbody>
         </table>
@@ -229,12 +236,12 @@ export function ReportsPage() {
               </tr>
             </thead>
             <tbody>
-              {(ivr.data?.hangups ?? []).length === 0 ? (
+              {ivrHangups.length === 0 ? (
                 <tr>
                   <td colSpan={2}>—</td>
                 </tr>
               ) : (
-                (ivr.data?.hangups ?? []).map((r) => (
+                ivrHangups.map((r) => (
                   <tr key={r.where}>
                     <td className="font-mono text-sm">{r.where}</td>
                     <td className="col-num">{r.count}</td>
@@ -271,8 +278,13 @@ function AsteriskLogCard() {
     if (typeof EventSource === "undefined") return;
     const es = new EventSource("/api/v1/admin/reports/asterisk-log");
     const meta = (ev: Event) => {
-      const data = JSON.parse((ev as MessageEvent).data) as { state?: string };
-      setState(data.state === "missing" ? "missing" : "open");
+      let data: { state?: string } | null = null;
+      try {
+        data = JSON.parse(String((ev as MessageEvent).data)) as { state?: string } | null;
+      } catch {
+        /* malformed meta frame: treat the stream as open */
+      }
+      setState(data?.state === "missing" ? "missing" : "open");
       setRows([]);
     };
     const line = (ev: Event) => {
@@ -303,9 +315,8 @@ function AsteriskLogCard() {
     if (pinnedRef.current && el) el.scrollTop = el.scrollHeight;
   }, [rows]);
 
-  function onScroll() {
-    const el = box.current;
-    if (!el) return;
+  function onScroll(e: UIEvent<HTMLDivElement>) {
+    const el = e.currentTarget;
     const atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 32;
     pinnedRef.current = atEnd;
     setPinned(atEnd);

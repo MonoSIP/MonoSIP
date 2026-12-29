@@ -29,6 +29,8 @@ type Outbound = {
   prepend?: string;
 };
 
+const OB_KEPT_DEFAULT = { stripPrefix: 0, prepend: "", fallbackTrunks: [] as string[] };
+
 export function RoutesPage() {
   const { t } = useTranslation();
   const qc = useQueryClient();
@@ -47,6 +49,11 @@ export function RoutesPage() {
   const [obTrunk, setObTrunk] = useState("");
   const [obPerm, setObPerm] = useState("localFixed");
   const [obEnabled, setObEnabled] = useState(true);
+  // Fields the form does not edit (set by backup restore or the API). An edit
+  // must carry them through instead of resetting them to the create defaults.
+  const [obKept, setObKept] = useState<{ stripPrefix: number; prepend: string; fallbackTrunks: string[] }>(
+    OB_KEPT_DEFAULT,
+  );
 
   const inbound = useQuery({
     queryKey: ["inbound"],
@@ -83,6 +90,7 @@ export function RoutesPage() {
     setObTrunk("");
     setObPerm("localFixed");
     setObEnabled(true);
+    setObKept(OB_KEPT_DEFAULT);
     setOutboundOpen(false);
   }
 
@@ -108,6 +116,11 @@ export function RoutesPage() {
     setObTrunk(r.trunkIds[0] ?? "");
     setObPerm(r.requiredPermission);
     setObEnabled(r.enabled);
+    setObKept({
+      stripPrefix: r.stripPrefix ?? 0,
+      prepend: r.prepend ?? "",
+      fallbackTrunks: r.trunkIds.slice(1),
+    });
     setOutboundOpen(true);
   }
 
@@ -138,9 +151,10 @@ export function RoutesPage() {
       const body = {
         name: obName,
         pattern: obPattern,
-        stripPrefix: 0,
-        prepend: "",
-        trunkIds: [obTrunk],
+        stripPrefix: obKept.stripPrefix,
+        prepend: obKept.prepend,
+        // No trunk picked → [] so the API rejects it instead of storing "".
+        trunkIds: obTrunk ? [obTrunk, ...obKept.fallbackTrunks.filter((id) => id !== obTrunk)] : [],
         requiredPermission: obPerm,
         enabled: obEnabled,
       };

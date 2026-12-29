@@ -39,8 +39,10 @@ export function MohPage() {
 
   const removeClass = useMutation({
     mutationFn: (m: MohClass) => api.delete(`/api/v1/admin/moh/${m.id}`),
-    onSuccess: () => {
+    onSuccess: (_data, m) => {
       toast.success(tr("Removed"));
+      // Its files are gone: do not keep playing a deleted class.
+      if (playing?.id === m.id) stopPlay();
       void qc.invalidateQueries({ queryKey: ["moh"] });
     },
     // 409 names the queue / IVR that still uses the class
@@ -156,7 +158,7 @@ export function MohPage() {
         toast.success(tr("Removed"));
         void qc.invalidateQueries({ queryKey: ["moh"] });
       })
-      .catch((e) => toast.error(String(e)));
+      .catch((e) => toast.error((e as Error).message));
   }
 
   return (

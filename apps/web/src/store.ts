@@ -19,7 +19,9 @@ type Store = {
 // theme instead (same contract as legacy-storage.ts).
 function readSavedTheme(): "dark" | "light" {
   try {
-    return (localStorage.getItem("monosip_theme") as "dark" | "light") || "dark";
+    // Only "light" opts out of the default; a stale or hand-edited value must
+    // not leak into Radix's `appearance` prop as an unknown theme.
+    return localStorage.getItem("monosip_theme") === "light" ? "light" : "dark";
   } catch {
     return "dark";
   }

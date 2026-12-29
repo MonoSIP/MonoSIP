@@ -122,6 +122,7 @@ export function SchedulesPage() {
   });
 
   const selected = list.data?.find((s) => s.id === selectedId) ?? null;
+  const [overrideUntilLocal, setOverrideUntilLocal] = useState("");
 
   useEffect(() => {
     if (!selected) return;
@@ -143,9 +144,12 @@ export function SchedulesPage() {
     setClosedDestId(selected.closedDestId ?? "");
     setHolidayDestType(selected.holidayDestType ?? "hangup");
     setHolidayDestId(selected.holidayDestId ?? "");
-  }, [selected?.id, list.dataUpdatedAt]);
+    // An end time typed for one schedule must not carry over to the next.
+    setOverrideUntilLocal("");
+    // Keyed on the id only: a refetch (override change, window focus) must not
+    // wipe ranges and destinations the admin has not saved yet.
+  }, [selected?.id]);
 
-  const [overrideUntilLocal, setOverrideUntilLocal] = useState("");
   const setOverride = useMutation({
     mutationFn: ({
       id,
@@ -158,7 +162,7 @@ export function SchedulesPage() {
     }) =>
       api.put(`/api/v1/admin/schedules/${id}/override`, {
         overrideMode: mode,
-        overrideUntil: until === undefined ? undefined : until,
+        overrideUntil: until,
       }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["schedules"] });
@@ -208,7 +212,7 @@ export function SchedulesPage() {
       setCreateOpen(false);
       setSelectedId(row.id);
       void qc.invalidateQueries({ queryKey: ["schedules"] });
-    },
+    },    onError: (e: Error) => toast.error(e.message),
   });
 
   const remove = useMutation({
@@ -216,13 +220,14 @@ export function SchedulesPage() {
     onSuccess: () => {
       setSelectedId(null);
       void qc.invalidateQueries({ queryKey: ["schedules"] });
-    },
+    },    onError: (e: Error) => toast.error(e.message),
   });
 
   const addHoliday = useMutation({
     mutationFn: () =>
       api.post("/api/v1/admin/holidays", {
-        scheduleId: selected?.id ?? null,
+        // Holidays are added from the schedule editor, which only renders with one selected.
+        scheduleId: selected!.id,
         date: holDate,
         name: holName,
         halfDay: holHalf,
@@ -232,7 +237,7 @@ export function SchedulesPage() {
       setHolName("");
       setHolHalf(false);
       void qc.invalidateQueries({ queryKey: ["holidays"] });
-    },
+    },    onError: (e: Error) => toast.error(e.message),
   });
 
   function updateRange(i: number, patch: Partial<Range>) {
@@ -565,7 +570,7 @@ export function SchedulesPage() {
                       for (const year of [thisYear, thisYear + 1]) {
                         const r = await api.post<{ inserted: number; year: number }>(
                           "/api/v1/admin/holidays/tr-pack",
-                          { scheduleId: selected?.id ?? null, year, locale: lang },
+                          { scheduleId: selected.id, year, locale: lang },
                         );
                         toast.success(t("schedules.trPackDone", { year: r.year, count: r.inserted }));
                       }

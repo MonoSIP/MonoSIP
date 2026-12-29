@@ -68,9 +68,10 @@ export function parseCallerId(raw: string): ParsedCallerId | null {
   if (CALLER_NUMBER.test(value)) return { name: null, number: value };
   const wrapped = value.match(/^(.*?)\s*<(\+?[0-9]{6,20})>$/);
   if (wrapped) {
-    const name = cleanCallerName(wrapped[1] ?? "");
+    // Both groups are mandatory in the pattern, so a match always fills them.
+    const name = cleanCallerName(wrapped[1]);
     if (!name) return null;
-    return { name, number: wrapped[2] ?? null };
+    return { name, number: wrapped[2] };
   }
   const name = cleanCallerName(value);
   if (!name) return null;
@@ -93,7 +94,9 @@ export const CallerIdSchema = z
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: callerIdMessage });
     }
   })
-  .transform((value) => formatCallerId(parseCallerId(value) ?? { name: null, number: null }));
+  // Zod skips the transform once superRefine has flagged the value, so it only
+  // ever sees input that parses.
+  .transform((value) => formatCallerId(parseCallerId(value)!));
 
 /** Matches dialplan conditions in config-writer (always / noanswer / busy / chanunavail). */
 export const ForwardingRuleSchema = z.object({
@@ -103,20 +106,27 @@ export const ForwardingRuleSchema = z.object({
   destId: z.string().nullable(),
 });
 
+/**
+ * Trunk text is interpolated into pjsip.conf lines; a CR/LF (or any control
+ * character) would end the line and let the value inject extra config.
+ */
+const confLine = (s: z.ZodString) =>
+  s.regex(/^[^\x00-\x1f\x7f]*$/, "Control characters and line breaks are not allowed");
+
 export const TrunkCreateSchema = z.object({
   name: z.string().min(1).max(100),
-  host: z.string().min(1),
+  host: confLine(z.string().min(1)),
   port: z.number().int().default(5060),
   transport: z.enum(["udp", "tcp", "tls"]).default("udp"),
   authType: z.enum(["userpass", "ip"]).default("userpass"),
-  username: z.string().optional().nullable(),
-  secret: z.string().optional().nullable(),
+  username: confLine(z.string()).optional().nullable(),
+  secret: confLine(z.string()).optional().nullable(),
   /** Number, display name, or Name <number>. Empty keeps the SIP username in From. */
   callerId: CallerIdSchema.optional().nullable(),
   /** SIP From domain / realm (defaults to host when empty). */
-  fromDomain: z.string().max(255).optional().nullable(),
+  fromDomain: confLine(z.string().max(255)).optional().nullable(),
   /** Optional outbound proxy host[:port]. */
-  outboundProxy: z.string().max(255).optional().nullable(),
+  outboundProxy: confLine(z.string().max(255)).optional().nullable(),
   /** REGISTER toward the provider (userpass only). */
   register: z.boolean().default(true),
   codecs: z.array(z.string()).default(["ulaw", "alaw"]),
@@ -203,10 +213,13 @@ export const QueueSchema = z.object({
     .default([]),
 });
 
+/** HH:MM on a 24h clock; 24:00 is allowed so a range can run to the end of the day. */
+const ClockTime = z.string().regex(/^(?:(?:[01]\d|2[0-3]):[0-5]\d|24:00)$/, "Use HH:MM (00:00-24:00)");
+
 export const ScheduleRangeSchema = z.object({
   dayOfWeek: z.number().int().min(0).max(6),
-  startTime: z.string().regex(/^\d{2}:\d{2}$/),
-  endTime: z.string().regex(/^\d{2}:\d{2}$/),
+  startTime: ClockTime,
+  endTime: ClockTime,
   status: z.enum(["open", "lunch"]),
 });
 
