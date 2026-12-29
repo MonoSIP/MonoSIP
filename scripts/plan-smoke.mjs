@@ -1,6 +1,11 @@
 #!/usr/bin/env node
 /**
  * Live smoke: verify Faz1–3 features from docs/*.md + TASKS.md against https://localhost
+ *
+ * Env: MONOSIP_BASE (default https://localhost), ADMIN_EMAIL / ADMIN_PASSWORD
+ *      (first-run password is printed in the container log), MONOSIP_CONTAINER
+ *      (all-in-one container name: run in-container checks with `docker exec`
+ *      instead of `docker compose exec <service>`).
  */
 import { execSync } from "node:child_process";
 import { readFileSync, existsSync } from "node:fs";
@@ -90,9 +95,15 @@ async function req(method, path, { cookie, body, headers = {}, raw = false } = {
   });
 }
 
+const CONTAINER = process.env.MONOSIP_CONTAINER;
+
 function docker(cmd) {
+  // cmd is "<compose service> <command…>"; the all-in-one runs every service in one container.
+  const full = CONTAINER
+    ? `docker exec -i ${CONTAINER} ${cmd.replace(/^\S+\s+/, "")}`
+    : `docker compose exec -T ${cmd}`;
   try {
-    return execSync(`docker compose exec -T ${cmd}`, {
+    return execSync(full, {
       encoding: "utf8",
       cwd: process.cwd(),
       maxBuffer: 2_000_000,
@@ -100,6 +111,32 @@ function docker(cmd) {
   } catch (e) {
     return e.stdout?.toString?.() || e.message;
   }
+}
+
+/**
+ * POST to an internal dialplan hook. The all-in-one only accepts these from
+ * loopback, so with MONOSIP_CONTAINER the request is made inside the container
+ * with the secret it generated (/data/.monosip-secrets).
+ */
+async function internalPost(path, body) {
+  if (!CONTAINER) {
+    return req("POST", path, { headers: { "x-monosip-internal": SECRET }, body });
+  }
+  const json = JSON.stringify(body).replace(/'/g, "'\\''");
+  const out = docker(
+    `monosip sh -c '. /data/.monosip-secrets; curl -s -w "\\n%{http_code}" -X POST ` +
+      `-H "x-monosip-internal: $INTERNAL_API_SECRET" -H "content-type: application/json" ` +
+      `-d '"'"'${json}'"'"' http://127.0.0.1:3000${path}'`,
+  );
+  const nl = out.lastIndexOf("\n");
+  const text = out.slice(0, nl);
+  let parsed = null;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    parsed = null;
+  }
+  return { status: Number(out.slice(nl + 1)) || 0, text, json: parsed };
 }
 
 async function expectStatus(name, method, path, opts, want) {
@@ -118,7 +155,10 @@ async function expectStatus(name, method, path, opts, want) {
 async function main() {
   // --- Auth ---
   const login = await req("POST", "/api/v1/admin/auth/login", {
-    body: { email: "admin@example.com", password: "Admin123!" },
+    body: {
+      email: process.env.ADMIN_EMAIL || "admin@example.com",
+      password: process.env.ADMIN_PASSWORD || "Admin123!",
+    },
   });
   if (login.status !== 200 || !login.setCookie) {
     bad("admin login", login.text);
@@ -260,9 +300,13 @@ async function main() {
     ["FWDDEPTH", /FWDDEPTH|FWD_VISITED/],
     ["Alert-Info distinctive ring", /Alert-Info/],
   ];
+  const queueList = await req("GET", "/api/v1/admin/queues", { cookie: admin });
+  const hasCallbackQueue = (queueList.json ?? []).some((q) => q.callbackEnabled);
   for (const [label, re] of greps) {
     if (re.test(conf)) ok(`dialplan ${label}`);
-    else if (label === "FWDDEPTH") {
+    else if (label === "queue callback" && !hasCallbackQueue) {
+      skp(`dialplan ${label}`, "no queue has callback enabled");
+    } else if (label === "FWDDEPTH") {
       // Present only when at least one extension→extension forward is configured
       skp(`dialplan ${label}`, "no extension forwards configured");
     } else bad(`dialplan ${label}`, "not found");
@@ -277,16 +321,14 @@ async function main() {
   if ([401, 403].includes(noSec.status)) ok("internal secret required");
   else bad("internal secret required", `HTTP ${noSec.status}`);
 
-  const withSec = await req("POST", "/api/v1/internal/dnd", {
-    headers: { "x-monosip-internal": SECRET },
-    body: { extension: "101", dnd: false },
-  });
+  const withSec = await internalPost("/api/v1/internal/dnd", { extension: "101", dnd: false });
   if (withSec.status === 200) ok("internal DND");
   else bad("internal DND", withSec.text);
 
-  const qcb = await req("POST", "/api/v1/internal/queue-callback", {
-    headers: { "x-monosip-internal": SECRET },
-    body: { queue: "300", number: "05321118888", place: 2 },
+  const qcb = await internalPost("/api/v1/internal/queue-callback", {
+    queue: "300",
+    number: "05321118888",
+    place: 2,
   });
   if (qcb.status === 200 && qcb.json?.ok) ok("internal queue-callback place");
   else bad("internal queue-callback", qcb.text);
@@ -426,16 +468,19 @@ async function main() {
     body: { name: "smoke-key", permissions: ["cdr"] },
   });
   const apiKey = keyCreate.json?.key || keyCreate.json?.token || keyCreate.json?.apiKey;
+  // Keys carry a one-time barrier secret that must accompany the public key id.
+  const barrier = keyCreate.json?.barrier;
+  const keyHeaders = { "x-api-key": apiKey, ...(barrier ? { "x-api-barrier": barrier } : {}) };
   if (apiKey) {
     ok("api-key create");
     const cdrExt = await req("GET", "/api/v1/ext/cdr", {
-      headers: { authorization: `Bearer ${apiKey}`, "x-api-key": apiKey },
+      headers: keyHeaders,
     });
     if (cdrExt.status === 200) ok("ext CDR with api-key");
     else bad("ext CDR with api-key", `HTTP ${cdrExt.status} ${cdrExt.text.slice(0, 120)}`);
 
     const origDenied = await req("POST", "/api/v1/ext/calls/originate", {
-      headers: { authorization: `Bearer ${apiKey}`, "x-api-key": apiKey },
+      headers: keyHeaders,
       body: { from: "101", to: "102" },
     });
     if ([401, 403].includes(origDenied.status)) ok("api-key denies originate without perm");
@@ -488,8 +533,9 @@ async function main() {
     bad("TTS health", e.message);
   }
 
-  // Coturn
-  try {
+  // Coturn (a separate Compose service; the all-in-one image has none)
+  if (CONTAINER) skp("coturn up", "all-in-one image has no coturn service");
+  else try {
     const ps = execSync("docker compose ps coturn --format '{{.Status}}'", {
       encoding: "utf8",
       cwd: process.cwd(),

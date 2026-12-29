@@ -1,6 +1,7 @@
 {
   "name": "monosip",
   "private": true,
+  "type": "module",
   "version": "1.10.0",
   "license": "MIT",
   "description": "Self-hosted company PBX. Asterisk, visual IVR, browser softphone, one Docker image.",

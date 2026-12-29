@@ -66,11 +66,15 @@ ENV HF_HOME=/models/hf \
     TTS_ENABLE_EMA=1 \
     TTS_URL=http://127.0.0.1:5500 \
     TTS_EMBEDDED=1
-# CPU torch first (default Linux wheel pulls CUDA). EMA's normalizer-tr is amd64-only;
-# build/deploy the all-in-one image on linux/amd64 for production (NineDeploy VPS).
-RUN pip3 install --no-cache-dir --break-system-packages \
+# CPU torch first (default Linux wheel pulls CUDA). EMA's normalizer-tr ships an
+# amd64 wheel only; on arm64 pip builds it from source (Rust via maturin), which
+# needs a C linker, so gcc is installed for this step and removed afterwards.
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
+  && pip3 install --no-cache-dir --break-system-packages \
       torch --index-url https://download.pytorch.org/whl/cpu \
   && pip3 install --no-cache-dir --break-system-packages -r /app/docker/tts/requirements.txt \
+  && apt-get purge -y --auto-remove gcc libc6-dev \
+  && rm -rf /var/lib/apt/lists/* /root/.cargo /root/.rustup /root/.cache \
   && mkdir -p /models/hf \
   && python3 -c "from ema_lightning import EMA; EMA().say('Merhaba', sample_rate=8000)" \
   && echo "Embedded TTS (EMA) cached"
