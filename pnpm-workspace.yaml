@@ -18,5 +18,7 @@ overrides:
   esbuild: "^0.28.2"           # vitest>esbuild (moderate, dev)
   "fast-uri@3": "^3.1.9"        # fastify>fast-uri (3.x line)
   "fast-uri@4": "^4.2.3"        # fastify>fast-uri (4.x line)
+  "cross-spawn@7": "^7.1.0"     # eslint>cross-spawn (critical, dev)
+  "vite@7": "^7.3.8"            # vitest/web>vite dev-server RCE (critical, dev)
 minimumReleaseAgeExclude:
   - "@fastify/static@11.0.0"
