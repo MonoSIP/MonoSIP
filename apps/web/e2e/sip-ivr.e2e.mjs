@@ -137,6 +137,11 @@ async function waitSip(phone, re, timeoutMs, from = 0) {
   return null;
 }
 
+/** Current end of a phone's SIP log: pass as `from` so an earlier REGISTER/OPTIONS 200 OK cannot match. */
+async function mark(phone) {
+  return (await sipLog(phone)).length;
+}
+
 async function dial(phone, number) {
   const input = phone.page.locator("input.input").first();
   await input.fill(number);
@@ -186,8 +191,9 @@ async function scenario(id, title, expect, fn) {
 /** Dial the IVR from `phone`, wait until the menu node runs, return the call start time. */
 async function reachMenu(phone) {
   const since = new Date(Date.now() - 2000);
+  const m = await mark(phone);
   await dial(phone, IVR);
-  const answered = await waitSip(phone, /^<< SIP\/2\.0 200 OK/, 15_000);
+  const answered = await waitSip(phone, /^<< SIP\/2\.0 200 OK/, 15_000, m);
   // Wait for the flow to reach the menu node before sending DTMF
   for (let i = 0; i < 60; i++) {
     const tl = await lastCallTimeline(phone.ext, since);
@@ -313,8 +319,9 @@ await scenario("I2", "Menu 1 → operator answers", "Press 1 → transfer to 102
   const { since } = await reachMenu(p);
   await pressKey(p, "1");
   const ring = await waitSip(op, /^<< INVITE /, 20_000);
+  const mOp = await mark(op);
   if (ring) await answer(op);
-  const opUp = ring ? await waitSip(op, /^>> SIP\/2\.0 200 OK/, 10_000) : null;
+  const opUp = ring ? await waitSip(op, /^>> SIP\/2\.0 200 OK/, 10_000, mOp) : null;
   await sleep(3000);
   const tl = await lastCallTimeline("101", since);
   const callerSip = (await sipLog(p)).slice(-15);
@@ -343,10 +350,11 @@ await scenario("I4", "Menu 2 → operator BUSY on another call", "103 is in a ca
   await waitRegistered(op);
   await waitRegistered(other);
   // Make 103 busy: 103 calls 102, 102 answers
+  const mBusy = await mark(op);
   await dial(op, "102");
   const r = await waitSip(other, /^<< INVITE /, 15_000);
   if (r) await answer(other);
-  const busyUp = await waitSip(op, /^<< SIP\/2\.0 200 OK/, 15_000);
+  const busyUp = await waitSip(op, /^<< SIP\/2\.0 200 OK/, 15_000, mBusy);
   const opFrom = (await sipLog(op)).length;
 
   const p = await openPhone("101");
@@ -402,10 +410,11 @@ await scenario("I7", "Busy softphone gets a second call directly", "103 in a cal
   const other = await openPhone("102");
   await waitRegistered(op);
   await waitRegistered(other);
+  const mBusy = await mark(op);
   await dial(op, "102");
   const r = await waitSip(other, /^<< INVITE /, 15_000);
   if (r) await answer(other);
-  await waitSip(op, /^<< SIP\/2\.0 200 OK/, 15_000);
+  await waitSip(op, /^<< SIP\/2\.0 200 OK/, 15_000, mBusy);
   const opFrom = (await sipLog(op)).length;
   const p = await openPhone("101");
   await waitRegistered(p);

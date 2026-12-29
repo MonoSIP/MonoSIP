@@ -10,7 +10,9 @@
  *   Q4 agents never answer → timeout overflow after maxWait
  *
  * Run: BASE_URL=http://localhost:3000 node apps/web/e2e/queue.e2e.mjs
- * Env: ADMIN_EMAIL / ADMIN_PASSWORD. Report → apps/web/e2e/artifacts/queue-report.json
+ * Env: ADMIN_EMAIL / ADMIN_PASSWORD, ONLY=Q1,Q3 to run a subset, SIP_DUMP=1 to print
+ *      every phone's SIP first lines when a scenario fails.
+ *      Report → apps/web/e2e/artifacts/queue-report.json
  */
 import { chromium } from "playwright";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -23,6 +25,7 @@ const AGENTS = ["291", "292"];
 const CALLER = "293";
 const PASS = (ext) => `testpass${ext}`;
 const MAX_WAIT = 25;
+const ONLY = (process.env.ONLY ?? "").split(",").map((x) => x.trim()).filter(Boolean);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const artifacts = path.join(path.dirname(fileURLToPath(import.meta.url)), "artifacts");
 mkdirSync(artifacts, { recursive: true });
@@ -94,14 +97,19 @@ async function phone(ext) {
   const r = await ctx.request.post(`${BASE}/api/v1/auth/login`, { data: { extension: ext, password: PASS(ext) } });
   if (!r.ok()) throw new Error(`login ${ext} ${r.status()}`);
   const page = await ctx.newPage();
+  const logs = [];
+  page.on("console", (m) => logs.push(`[${m.type()}] ${m.text()}`));
+  page.on("pageerror", (e) => logs.push(`[pageerror] ${e.message}`));
   await page.addInitScript(SIP_TAP);
   await page.goto(`${BASE}/portal/phone`);
   await page.getByText(/^(Registered|Kayıtlı)$/).first().waitFor({ timeout: 20000 });
-  const p = { ext, ctx, page };
+  const p = { ext, ctx, page, logs };
   phones.push(p);
   return p;
 }
 const sip = (p) => p.page.evaluate(() => window.__sip);
+/** Current end of a phone's SIP log: pass as `from` so an earlier REGISTER/OPTIONS 200 OK cannot match. */
+const mark = async (p) => (await sip(p)).length;
 async function waitSip(p, re, ms, from = 0) {
   const t0 = Date.now();
   while (Date.now() - t0 < ms) {
@@ -131,12 +139,21 @@ async function closeAll() {
 
 const results = [];
 async function scenario(id, title, fn) {
+  if (ONLY.length && !ONLY.includes(id)) return;
   process.stdout.write(`${id} ${title} … `);
   let r;
   try {
     r = await fn();
   } catch (e) {
     r = { ok: false, evidence: { error: String(e?.message ?? e) } };
+  }
+  if (!r.ok && process.env.SIP_DUMP) {
+    for (const p of phones) {
+      const t0 = (await sip(p))[0]?.t ?? 0;
+      console.log(`\n--- ${p.ext}`);
+      for (const l of await sip(p)) console.log(`  +${l.t - t0}ms ${l.m}`);
+      for (const l of p.logs) console.log(`  ${l}`);
+    }
   }
   await closeAll();
   results.push({ id, title, ...r });
@@ -152,8 +169,9 @@ await scenario("Q1", "An agent answers the queue call", async () => {
   // Agents ring after the entry announcements (position + hold time)
   const r1 = await waitSip(a1, /^<< INVITE /, 30000);
   const r2 = await waitSip(a2, /^<< INVITE /, 1000);
+  const m1 = await mark(a1);
   if (r1) await answer(a1);
-  const up = r1 ? await waitSip(a1, /^>> SIP\/2\.0 200 OK/, 8000) : null;
+  const up = r1 ? await waitSip(a1, /^>> SIP\/2\.0 200 OK/, 8000, m1) : null;
   await sleep(4000); // talk a moment
   await hangup(c);
   await sleep(4000);
@@ -168,15 +186,17 @@ await scenario("Q1", "An agent answers the queue call", async () => {
 await scenario("Q2", "Busy agent is skipped, free agent rings", async () => {
   const a1 = await phone("291");
   const a2 = await phone("292");
+  const m0 = await mark(a1);
   await dial(a1, "900"); // 291 busy in the IVR
-  await waitSip(a1, /^<< SIP\/2\.0 200 OK/, 15000);
+  await waitSip(a1, /^<< SIP\/2\.0 200 OK/, 15000, m0);
   const from1 = (await sip(a1)).length;
   const c = await phone(CALLER);
   await dial(c, QUEUE);
   const r2 = await waitSip(a2, /^<< INVITE /, 30000);
   const r1 = (await sip(a1)).slice(from1).some((l) => /^<< INVITE /.test(l.m));
+  const m2 = await mark(a2);
   if (r2) await answer(a2);
-  const up = r2 ? await waitSip(a2, /^>> SIP\/2\.0 200 OK/, 8000) : null;
+  const up = r2 ? await waitSip(a2, /^>> SIP\/2\.0 200 OK/, 8000, m2) : null;
   return { ok: !!r2 && !!up && !r1, evidence: { freeAgentRang: !!r2, busyAgentRang: r1, connected: !!up } };
 });
 

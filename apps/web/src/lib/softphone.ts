@@ -7,8 +7,15 @@ import {
   SessionState,
   TransportState,
   type Session,
+  Web,
 } from "sip.js";
 import i18n from "i18next";
+import {
+  enableEarlyIceComplete,
+  hasTurnServer,
+  ICE_GATHERING_TIMEOUT_MS,
+  type EarlyIceSdh,
+} from "./early-ice";
 
 export type SoftphoneStatus = "idle" | "connecting" | "registered" | "error";
 
@@ -273,7 +280,6 @@ export class Softphone {
       } catch {
         dest = ctx.destination;
       }
-      let stopped = false;
       const blip = (t0: number, freq: number, dur: number, peak: number, type: OscillatorType) => {
         const gain = ctx.createGain();
         gain.gain.setValueAtTime(0.0001, t0);
@@ -287,8 +293,8 @@ export class Softphone {
         osc.start(t0);
         osc.stop(t0 + dur + 0.02);
       };
+      // clearInterval in stop() is synchronous, so no tick runs after it.
       const tick = () => {
-        if (stopped) return;
         const t0 = ctx.currentTime;
         if (kind === "ringtone") {
           blip(t0, 880, 0.18, 0.22, "triangle");
@@ -313,7 +319,6 @@ export class Softphone {
       const id = window.setInterval(tick, kind === "ringtone" ? 3000 : 4000);
       this.ringOsc = {
         stop: () => {
-          stopped = true;
           this.ringAudio.pause();
           this.ringAudio.srcObject = null;
           clearInterval(id);
@@ -434,6 +439,7 @@ export class Softphone {
   ) {
     const epoch = this.epoch;
     this.link += 1;
+    const link = this.link;
     this.connectOpts = opts;
     // disconnect() raises intentionalStop so the old socket's close is ignored.
     // The new session must lower it again, or a later PBX reboot stays "registered".
@@ -485,6 +491,8 @@ export class Softphone {
       });
     }
 
+    const baseSdhFactory = Web.defaultSessionDescriptionHandlerFactory();
+    const wantRelay = hasTurnServer(iceServers);
     this.ua = new UserAgent({
       uri,
       authorizationUsername: sipUser,
@@ -496,9 +504,17 @@ export class Softphone {
         keepAliveInterval: 30,
         keepAliveDebounce: 10,
       },
+      sessionDescriptionHandlerFactory: (session, options) => {
+        const sdh = baseSdhFactory(session, options);
+        // Send the SDP once a public candidate is in, not after every STUN
+        // server on every interface has answered (see early-ice.ts).
+        enableEarlyIceComplete(sdh as unknown as EarlyIceSdh, { wantRelay });
+        return sdh;
+      },
       sessionDescriptionHandlerFactoryOptions: {
         // Keep getUserMedia constraints minimal — device picks happen in setInputDevice.
         constraints: this.sipMediaConstraints(),
+        iceGatheringTimeout: ICE_GATHERING_TIMEOUT_MS,
         peerConnectionConfiguration: {
           iceServers,
         },
@@ -522,9 +538,10 @@ export class Softphone {
           "";
         this.callPeer = String(from);
         this.callStartedAt = null;
+        this.resetCallControls();
         this.setCallPhase("ringing", { seconds: 0, peer: this.callPeer });
         this.onSession?.(invitation);
-        invitation.stateChange.addListener((state) => this.handleState(state));
+        invitation.stateChange.addListener((state) => this.handleState(state, invitation));
         this.remoteAudio.muted = true;
         this.startLocalRingback("ringtone");
         this.notifyIncoming(invitation);
@@ -532,13 +549,14 @@ export class Softphone {
     };
 
     this.ua.transport.stateChange.addListener((state) => {
+      // A replaced agent's socket closing late is not this connection dropping.
+      if (this.link !== link) return;
       if (state === TransportState.Disconnected) this.onTransportLost();
     });
 
     try {
       await this.ua.start();
       if (this.epoch !== epoch || this.intentionalStop) return;
-      const link = this.link;
       this.registerer = new Registerer(this.ua, { expires: 90 });
       this.registerer.stateChange.addListener((state) => {
         if (this.link !== link) return;
@@ -589,9 +607,10 @@ export class Softphone {
     this.callPeer = cleaned;
     this.callStartedAt = Date.now();
     this.rtpWarned = false;
+    this.resetCallControls();
     this.setCallPhase("dialing", { seconds: 0, peer: cleaned });
     this.onSession?.(inviter);
-    inviter.stateChange.addListener((state) => this.handleState(state));
+    inviter.stateChange.addListener((state) => this.handleState(state, inviter));
     this.startLocalRingback();
     try {
       await inviter.invite({
@@ -750,6 +769,15 @@ export class Softphone {
     return this.localMuted;
   }
 
+  /**
+   * A new call starts unmuted and off hold. The portal resets its buttons when a
+   * call ends; leaving these set made un-hold keep the next call's mic silent.
+   */
+  private resetCallControls() {
+    this.localMuted = false;
+    this.held = false;
+  }
+
   async setHold(hold: boolean) {
     if (!this.session || this.session.state !== SessionState.Established) return;
     this.held = hold;
@@ -820,9 +848,17 @@ export class Softphone {
       if (state === SessionState.Terminated) this.consultSession = null;
       if (state === SessionState.Established) this.attachRemoteMedia(inviter);
     });
-    await inviter.invite({
-      sessionDescriptionHandlerModifiers: [this.preferPcmuSdpModifier],
-    });
+    try {
+      await inviter.invite({
+        sessionDescriptionHandlerModifiers: [this.preferPcmuSdpModifier],
+      });
+    } catch (e) {
+      // A consult that never went out must not block the next one or leave the caller on hold.
+      if (this.consultSession === inviter) this.consultSession = null;
+      await this.setHold(false).catch(() => undefined);
+      this.held = false;
+      throw this.friendlyMediaError(e);
+    }
   }
 
   /** Complete attended transfer (REFER with Replaces). */
@@ -1018,7 +1054,10 @@ export class Softphone {
     });
   }
 
-  private handleState(state: SessionState) {
+  private handleState(state: SessionState, from: Session) {
+    // A call that ended locally (hangup, transfer) can report Terminated late, after a
+    // newer call took over the phone. That event must not end the newer call.
+    if (this.session && from !== this.session) return;
     if (
       (state === SessionState.Establishing || state === SessionState.Established) &&
       this.session
@@ -1132,8 +1171,8 @@ export class Softphone {
     void this.loseLink();
   }
 
+  /** Only called through onTransportLost(), which already checked the guards. */
   private loseLink(): Promise<void> {
-    if (this.intentionalStop || this.recovering || !this.connectOpts) return Promise.resolve();
     this.recovering = true;
     this.link += 1;
     this.clearLinkTimers();
@@ -1161,7 +1200,7 @@ export class Softphone {
     let settled = false;
     this.probeWaitTimer = setTimeout(() => {
       this.probeWaitTimer = null;
-      if (settled) return;
+      // finish() clears this timer, so reaching here means no answer came.
       settled = true;
       this.onTransportLost();
     }, 10_000);
