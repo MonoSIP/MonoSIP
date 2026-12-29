@@ -1,4 +1,4 @@
-const version = "1.10.1";
+const version = "1.10.2";
 const repo = "https://github.com/MonoSIP/MonoSIP";
 
 export const site = {
@@ -25,19 +25,19 @@ export const sourceDoc = (file: string) =>
 
 export const releaseHighlights = [
   {
-    icon: "phone",
-    title: "Calls connect in half a second.",
-    text: "The browser softphone sends its answer as soon as a public ICE candidate is in, instead of waiting 5 s for every STUN server and interface. Queue agents no longer lose the call while answering.",
-  },
-  {
     icon: "shield",
-    title: "IP allowlists fail closed.",
-    text: "A malformed admin or portal IP rule such as 10.0.0.1/ no longer allows every address. Octets and prefixes are validated, and only an explicit /0 allows all.",
+    title: "No high or critical advisories.",
+    text: "Every high-severity dependency advisory is patched; pnpm audit reports none at high or critical level.",
   },
   {
     icon: "network",
-    title: "Dial patterns match Asterisk.",
-    text: "In outbound routes . means one or more digits and ! zero or more, as in Asterisk, so _9. no longer matches a bare 9.",
+    title: "Hardened WebSocket and router.",
+    text: "ws closes the pong-flood memory exhaustion on the live and softphone sockets, and React Router fixes a route-manifest DoS and a deserializer prototype pollution.",
+  },
+  {
+    icon: "server",
+    title: "Stricter certificate handling.",
+    text: "The Let’s Encrypt client gets node-forge with subjectAltName host checks and signature validation fixes, and an axios without the fetch-signal prototype pollution.",
   },
 ];
 export const referenceDocs = [

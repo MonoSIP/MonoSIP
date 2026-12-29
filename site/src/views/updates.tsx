@@ -123,35 +123,43 @@ export function UpdatesPage({ locale = "en" }: { locale?: Locale }) {
         <div className="development-grid">
           <article>
             <h3>
-              {L("Mail that always closes.", "Her zaman kapanan e-posta.")}
+              {L(
+                "Half-second answers (1.10.1).",
+                "Yarım saniyede cevap (1.10.1).",
+              )}
             </h3>
             <p>
               {L(
-                "SMTP over TLS works with an IP-address host, a stalled STARTTLS handshake times out after 20 s, and a failed send closes its connection.",
-                "IP adresli sunucuya TLS ile SMTP çalışır, takılan STARTTLS el sıkışması 20 sn’de zaman aşımına uğrar ve başarısız gönderim bağlantısını kapatır.",
+                "The browser softphone answers and dials as soon as a public ICE candidate is in, instead of waiting 5 s for every STUN server.",
+                "Tarayıcı telefonu, her STUN sunucusu için 5 sn beklemek yerine ilk genel ICE adayı gelince cevaplar ve arar.",
               )}
             </p>
           </article>
           <article>
             <h3>
               {L(
-                "Certificate renewals report errors.",
-                "Sertifika yenileme hatayı bildirir.",
+                "Fail-closed allowlists (1.10.1).",
+                "Kapalı başarısız izin listeleri (1.10.1).",
               )}
             </h3>
             <p>
               {L(
-                "An ACME failure without an error message now ends as a reported failure instead of breaking the renewal job; the designer test call no longer crashes on a node saved without data.",
-                "Mesajı olmayan bir ACME hatası artık yenileme işini bozmak yerine bildirilen bir hata olarak biter; tasarımcının test araması verisiz kaydedilmiş bir düğümde çökmez.",
+                "A malformed IP rule such as 10.0.0.1/ no longer allows every address, and outbound dial patterns read . and ! as Asterisk does.",
+                "10.0.0.1/ gibi hatalı bir IP kuralı artık her adrese izin vermez; giden arama desenleri . ve ! karakterlerini Asterisk gibi okur.",
               )}
             </p>
           </article>
           <article>
-            <h3>{L("Clearer portal states.", "Daha net portal durumları.")}</h3>
+            <h3>
+              {L(
+                "Mail, certificates and portal (1.10.1).",
+                "E-posta, sertifika ve portal (1.10.1).",
+              )}
+            </h3>
             <p>
               {L(
-                "My recordings says when the list cannot be loaded instead of showing an empty inbox, and the media-port warning is translated into Turkish.",
-                "Kayıtlarım, liste yüklenemediğinde boş kutu göstermek yerine bunu söyler; medya portu uyarısı Türkçeye çevrildi.",
+                "SMTP over TLS to an IP host works and never hangs, ACME errors are reported, and My recordings says when its list cannot be loaded.",
+                "IP adresli sunucuya TLS ile SMTP çalışır ve asılı kalmaz, ACME hataları bildirilir, Kayıtlarım listesi yüklenemediğinde bunu söyler.",
               )}
             </p>
           </article>

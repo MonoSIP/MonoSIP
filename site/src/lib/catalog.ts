@@ -57,19 +57,19 @@ const referenceTr = [
 
 export const highlightsTr = [
   {
-    icon: "phone" as const,
-    title: "Aramalar yarım saniyede bağlanır.",
-    text: "Tarayıcı telefonu, her STUN sunucusu ve arayüz için 5 sn beklemek yerine ilk genel ICE adayı gelince cevabı gönderir. Kuyruk ajanları cevap verirken çağrıyı kaçırmaz.",
-  },
-  {
     icon: "shield" as const,
-    title: "IP izin listeleri kapalı başarısız olur.",
-    text: "10.0.0.1/ gibi hatalı bir yönetici veya portal IP kuralı artık her adrese izin vermez. Oktetler ve önekler doğrulanır; yalnızca açık /0 hepsine izin verir.",
+    title: "Yüksek veya kritik açık yok.",
+    text: "Yüksek önemdeki tüm bağımlılık açıkları yamalandı; pnpm audit yüksek veya kritik seviyede bulgu göstermiyor.",
   },
   {
     icon: "network" as const,
-    title: "Arama desenleri Asterisk ile aynı.",
-    text: "Giden rotalarda . bir veya daha fazla, ! sıfır veya daha fazla rakam demektir; _9. artık tek başına 9 ile eşleşmez.",
+    title: "Sağlamlaştırılmış WebSocket ve yönlendirici.",
+    text: "ws, canlı ve telefon soketlerindeki pong seli bellek tüketmesini kapatır; React Router, rota manifesti DoS’unu ve bir prototype pollution açığını giderir.",
+  },
+  {
+    icon: "server" as const,
+    title: "Daha sıkı sertifika işleme.",
+    text: "Let’s Encrypt istemcisi subjectAltName ana makine kontrolü ve imza doğrulama düzeltmeleri olan node-forge ile, fetch-signal prototype pollution açığı olmayan bir axios kullanır.",
   },
 ];
 
