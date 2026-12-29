@@ -58,18 +58,18 @@ const referenceTr = [
 export const highlightsTr = [
   {
     icon: "phone" as const,
-    title: "Yanıtlanan arama yanıtlı kalır.",
-    text: "Kayıtlı IVR → dahili aktarımları, arayan köprüde kapatsa bile artık NOANSWER bitmez. Hangup CDR ve kayıt sonlandırma disposition ile billsec’i doğru tutar.",
+    title: "Aramalar yarım saniyede bağlanır.",
+    text: "Tarayıcı telefonu, her STUN sunucusu ve arayüz için 5 sn beklemek yerine ilk genel ICE adayı gelince cevabı gönderir. Kuyruk ajanları cevap verirken çağrıyı kaçırmaz.",
+  },
+  {
+    icon: "shield" as const,
+    title: "IP izin listeleri kapalı başarısız olur.",
+    text: "10.0.0.1/ gibi hatalı bir yönetici veya portal IP kuralı artık her adrese izin vermez. Oktetler ve önekler doğrulanır; yalnızca açık /0 hepsine izin verir.",
   },
   {
     icon: "network" as const,
-    title: "Trunk için UDP 5070 şart.",
-    text: "5070/udp yayınlayın ve MONOSIP_TRUNK_SIP_PUBLISHED=1 koyun. Eksikte health uyarır; yazılımsal telefon bandı yalnızca RTP ve host sorunlarını gösterir.",
-  },
-  {
-    icon: "sound" as const,
-    title: "Trunk continue sonrası kayıt.",
-    text: "Stasis continue ile trunk aramasından sonra MixMonitor hangup’ta kaydı kapatır; yanıtlanan dış bacakların ses dosyası kalır.",
+    title: "Arama desenleri Asterisk ile aynı.",
+    text: "Giden rotalarda . bir veya daha fazla, ! sıfır veya daha fazla rakam demektir; _9. artık tek başına 9 ile eşleşmez.",
   },
 ];
 

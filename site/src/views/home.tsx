@@ -7,7 +7,8 @@ import { CodeBlock } from "@/components/code-block";
 import { Architecture } from "@/components/architecture";
 import type { Locale } from "@/lib/locale";
 import { pathFor } from "@/lib/locale";
-import { site, dockerCommand, sourceDoc, releaseHighlights } from "@/lib/site";
+import { site, dockerCommand, sourceDoc } from "@/lib/site";
+import { highlightsFor } from "@/lib/catalog";
 
 type L = (en: string, tr: string) => string;
 
@@ -176,30 +177,12 @@ const faqs = (L: L) => [
   ],
 ];
 
-const highlightsTr = [
-  {
-    icon: "sound",
-    title: "Her dahili için bir sesli mesaj kutusu.",
-    text: "Kim aradığını görün, mesajı dinleyin, okundu işaretleyin ve çalışan portalından silin.",
-  },
-  {
-    icon: "phone",
-    title: "Operatörünüzün beklediği arayan kimliği.",
-    text: "Giden numarayı, hattın kaydındaki SIP kullanıcı adından ayrı ayarlayın.",
-  },
-  {
-    icon: "shield",
-    title: "Hazır, santralin hazır olduğu anlamına gelir.",
-    text: "Sağlık ucu, PostgreSQL, Asterisk ve arama planı hazır olmadan sistemi sağlıklı saymaz.",
-  },
-];
-
 export function HomePage({ locale = "en" }: { locale?: Locale }) {
   const L = (en: string, tr: string) => (locale === "tr" ? tr : en);
   const href = (path: string) => pathFor(locale, path);
   const featureList = features(L);
   const faqList = faqs(L);
-  const highlights = locale === "tr" ? highlightsTr : releaseHighlights;
+  const highlights = highlightsFor(locale);
   const structured = {
     "@context": "https://schema.org",
     "@type": ["SoftwareApplication", "SoftwareSourceCode"],

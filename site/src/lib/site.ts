@@ -1,4 +1,4 @@
-const version = "1.10.0";
+const version = "1.10.1";
 const repo = "https://github.com/MonoSIP/MonoSIP";
 
 export const site = {
@@ -12,7 +12,7 @@ export const site = {
   image: `ghcr.io/monosip/monosip:${version}`,
   sourceRevision: "8a6cc10b53f991eb37757932eacc3c68e6b6e2d8",
   developmentRevision: "8a6cc10",
-  reviewed: "28 November 2026",
+  reviewed: "29 December 2026",
   description:
     "A self-hosted Asterisk PBX for small offices. Connect SIP providers, route calls with visual IVR, and give your team a browser softphone and voicemail inbox. Run it with Docker on your Linux server.",
 };
@@ -26,18 +26,18 @@ export const sourceDoc = (file: string) =>
 export const releaseHighlights = [
   {
     icon: "phone",
-    title: "Answered calls stay answered.",
-    text: "IVR → extension transfers with a recording no longer finish as NOANSWER when the caller hangs up mid-bridge. Hangup CDR and recording finalize keep disposition and billsec correct.",
+    title: "Calls connect in half a second.",
+    text: "The browser softphone sends its answer as soon as a public ICE candidate is in, instead of waiting 5 s for every STUN server and interface. Queue agents no longer lose the call while answering.",
+  },
+  {
+    icon: "shield",
+    title: "IP allowlists fail closed.",
+    text: "A malformed admin or portal IP rule such as 10.0.0.1/ no longer allows every address. Octets and prefixes are validated, and only an explicit /0 allows all.",
   },
   {
     icon: "network",
-    title: "Trunk UDP 5070 is required.",
-    text: "Publish 5070/udp and set MONOSIP_TRUNK_SIP_PUBLISHED=1. Health warns when it is missing; the softphone banner only shows RTP and host issues.",
-  },
-  {
-    icon: "sound",
-    title: "Recordings after trunk continue.",
-    text: "MixMonitor registers on hangup after Stasis continue to trunk dial, so answered outbound legs keep their recording file.",
+    title: "Dial patterns match Asterisk.",
+    text: "In outbound routes . means one or more digits and ! zero or more, as in Asterisk, so _9. no longer matches a bare 9.",
   },
 ];
 export const referenceDocs = [

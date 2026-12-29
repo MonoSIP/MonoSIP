@@ -45,8 +45,8 @@ export function UpdatesPage({ locale = "en" }: { locale?: Locale }) {
             <h2 id="stable-release">MonoSIP {site.version}</h2>
             <p>
               {L(
-                "Released 28 November 2026 · Linux / AMD64 · MIT",
-                "28 Kasım 2026’da yayımlandı · Linux / AMD64 · MIT",
+                "Released 29 December 2026 · Linux / AMD64 · MIT",
+                "29 Aralık 2026’da yayımlandı · Linux / AMD64 · MIT",
               )}
             </p>
           </div>
@@ -93,11 +93,16 @@ export function UpdatesPage({ locale = "en" }: { locale?: Locale }) {
         <span className="release-status development">
           {L("MAIN BRANCH / AFTER", "ANA DAL / SONRA")} v{site.version}
         </span>
-        <h2 id="main-work">{L("Also in this release.", "Bu sürümde ayrıca.")}</h2>
+        <h2 id="main-work">
+          {L("Also in this release.", "Bu sürümde ayrıca.")}
+        </h2>
         <p>
           {tr ? (
             <>
-              {site.reviewed.replace("November", "Kasım")} tarihinde{" "}
+              {site.reviewed
+                .replace("November", "Kasım")
+                .replace("December", "Aralık")}{" "}
+              tarihinde{" "}
               <a href={`${site.repo}/commit/${site.developmentRevision}`}>
                 <code>{site.developmentRevision}</code>
               </a>{" "}
@@ -110,44 +115,48 @@ export function UpdatesPage({ locale = "en" }: { locale?: Locale }) {
               <a href={`${site.repo}/commit/${site.developmentRevision}`}>
                 <code>{site.developmentRevision}</code>
               </a>{" "}
-              on {site.reviewed}. Everything on the main branch is in the
-              v{site.version} release.
+              on {site.reviewed}. Everything on the main branch is in the v
+              {site.version} release.
             </>
           )}
         </p>
         <div className="development-grid">
           <article>
-            <h3>{L("Marketing site on Next.js 16.4.6.", "Tanıtım sitesi Next.js 16.4.6.")}</h3>
+            <h3>
+              {L("Mail that always closes.", "Her zaman kapanan e-posta.")}
+            </h3>
             <p>
               {L(
-                "The public site ships on a patched Next.js release with WCAG AA contrast fixes for light and dark themes.",
-                "Herkese açık site, yamalı bir Next.js sürümünde ve açık/koyu temalar için WCAG AA kontrast düzeltmeleriyle geliyor.",
+                "SMTP over TLS works with an IP-address host, a stalled STARTTLS handshake times out after 20 s, and a failed send closes its connection.",
+                "IP adresli sunucuya TLS ile SMTP çalışır, takılan STARTTLS el sıkışması 20 sn’de zaman aşımına uğrar ve başarısız gönderim bağlantısını kapatır.",
               )}
             </p>
           </article>
           <article>
-            <h3>{L("External forward guard copy.", "Harici yönlendirme uyarısı.")}</h3>
+            <h3>
+              {L(
+                "Certificate renewals report errors.",
+                "Sertifika yenileme hatayı bildirir.",
+              )}
+            </h3>
             <p>
               {L(
-                "Enabling an external forward without Mobile forward OK now shows a clear Turkish and English message before save.",
-                "Cebe yönlendirme serbest olmadan harici yönlendirme kaydı, kayıt öncesi net bir Türkçe ve İngilizce uyarı gösterir.",
+                "An ACME failure without an error message now ends as a reported failure instead of breaking the renewal job; the designer test call no longer crashes on a node saved without data.",
+                "Mesajı olmayan bir ACME hatası artık yenileme işini bozmak yerine bildirilen bir hata olarak biter; tasarımcının test araması verisiz kaydedilmiş bir düğümde çökmez.",
               )}
             </p>
           </article>
           <article>
-            <h3>{L("Trunk status from AMI.", "AMI’den hat durumu.")}</h3>
+            <h3>{L("Clearer portal states.", "Daha net portal durumları.")}</h3>
             <p>
               {L(
-                "Registered and idle trunks map to up; unreachable and AMI errors map to down, so the panel no longer inverts live status.",
-                "Kayıtlı ve boşta hatlar up, ulaşılamayan ve AMI hataları down olur; panel canlı durumu ters göstermez.",
+                "My recordings says when the list cannot be loaded instead of showing an empty inbox, and the media-port warning is translated into Turkish.",
+                "Kayıtlarım, liste yüklenemediğinde boş kutu göstermek yerine bunu söyler; medya portu uyarısı Türkçeye çevrildi.",
               )}
             </p>
           </article>
         </div>
-        <a
-          className="text-link"
-          href={`${site.repo}/commits/v${site.version}`}
-        >
+        <a className="text-link" href={`${site.repo}/commits/v${site.version}`}>
           {L("Follow the source changes", "Kaynak değişikliklerini izleyin")}{" "}
           <Icon name="external" />
         </a>
