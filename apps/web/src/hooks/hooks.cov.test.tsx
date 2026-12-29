@@ -7,7 +7,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("sonner", () => ({ toast: { message: vi.fn() } }));
 vi.mock("../lib/api", () => ({ api: { get: vi.fn(async () => null) } }));
 // A two-part version (as a hand-built dev bundle may carry) must still yield x.y.z.
-vi.mock("../lib/version", () => ({ APP_VERSION: "2.1" }));
+const ver = vi.hoisted(() => ({ value: "2.1" }));
+vi.mock("../lib/version", () => ({
+  get APP_VERSION() {
+    return ver.value;
+  },
+}));
 
 import { useStore } from "../store";
 import { usePortalLive } from "./usePortalLive";
@@ -15,6 +20,7 @@ import { useUpdateCheck } from "./useUpdateCheck";
 import { api } from "../lib/api";
 
 afterEach(() => {
+  ver.value = "2.1";
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   useStore.setState({ actor: null });
@@ -60,5 +66,14 @@ describe("useUpdateCheck preview", () => {
       name: "v2.1.1",
     });
     expect(api.get).not.toHaveBeenCalled();
+  });
+
+  it("reads a non-numeric part as 0, whatever the shipped version is", async () => {
+    ver.value = "3.x.0-dev";
+    vi.stubEnv("VITE_UPDATE_PREVIEW", "1");
+    useStore.setState({ actor: { type: "admin", id: "a", email: "a@x" } as never });
+    const { result } = renderHook(() => useUpdateCheck());
+    await waitFor(() => expect(result.current.status).not.toBeNull());
+    expect(result.current.status).toMatchObject({ current: "3.x.0-dev", latest: "3.0.1" });
   });
 });

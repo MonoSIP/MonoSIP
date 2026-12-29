@@ -12,7 +12,7 @@ allowBuilds:
 # Security remediation — force patched transitive dependencies (QA audit phase 2).
 # These parents are already at their latest; only the transitive was vulnerable.
 overrides:
-  node-forge: "^1.4.4"          # acme-client>node-forge advisories (<=1.4.2)
+  node-forge: "^1.6.0"          # acme-client>node-forge (SAN host check, signature "=" bypass)
   follow-redirects: "^1.16.3"   # acme-client>axios>follow-redirects (1.16.0-1.16.1)
   tinypool: "^2.2.0"            # vitest>tinypool (critical, dev)
   esbuild: "^0.28.2"           # vitest>esbuild (moderate, dev)
@@ -20,5 +20,9 @@ overrides:
   "fast-uri@4": "^4.2.3"        # fastify>fast-uri (4.x line)
   "cross-spawn@7": "^7.1.0"     # eslint>cross-spawn (critical, dev)
   "vite@7": "^7.3.8"            # vitest/web>vite dev-server RCE (critical, dev)
+  "ws@8": "^8.23.0"             # fastify-websocket/jsdom>ws pong-flood DoS (high)
+  axios: "^1.21.0"              # acme-client>axios fetch-signal prototype pollution (high)
+  es-toolkit: "^1.53.1"         # recharts>es-toolkit compat template injection (high)
 minimumReleaseAgeExclude:
   - "@fastify/static@11.0.0"
+  - node-forge@1.6.0

@@ -2,12 +2,17 @@ import { act, fireEvent, render, renderHook, screen } from "@testing-library/rea
 import { describe, expect, it, vi } from "vitest";
 import { Modal, SectionCard, usePendingAction } from "./ui";
 
-/** Radix registers its outside-press listener one task after mount. */
+/**
+ * A full outside primary-button press: Radix registers its listener one task
+ * after mount, and for button 0 it dismisses on the click that follows the
+ * pointerdown (as in a browser), not on the pointerdown alone.
+ */
 async function outsidePress() {
   await act(async () => {
     await new Promise((r) => setTimeout(r, 0));
   });
-  fireEvent.pointerDown(document.body);
+  fireEvent.pointerDown(document.body, { button: 0 });
+  fireEvent.click(document.body);
 }
 
 describe("usePendingAction", () => {
