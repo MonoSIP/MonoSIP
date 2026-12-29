@@ -20,7 +20,23 @@ export type SmtpAttachment = {
   buffer?: Buffer;
 };
 
-/** Minimal SMTP client (AUTH LOGIN + STARTTLS when port 587). Supports optional attachments. */
+/** One header value on one line: a CR/LF would start a new header (or SMTP command). */
+function oneLine(value: string): string {
+  return String(value).replace(/[\r\n]+/g, " ").trim();
+}
+
+/** RFC 2047 encoded-word for non-ASCII headers (Turkish subjects arrived as mojibake). */
+function encodeHeader(value: string): string {
+  const v = oneLine(value);
+  return /^[\x20-\x7e]*$/.test(v) ? v : `=?UTF-8?B?${Buffer.from(v, "utf8").toString("base64")}?=`;
+}
+
+/** Text body with CRLF line ends and SMTP dot-stuffing (RFC 5321 §4.5.2). */
+function smtpBody(body: string): string {
+  return body.replace(/\r?\n/g, "\r\n").replace(/^\./gm, "..");
+}
+
+/** Minimal SMTP client (AUTH LOGIN; STARTTLS on 25/587, implicit TLS on 465). Supports optional attachments. */
 export async function sendSmtpMail(
   cfg: SmtpConfig,
   subject: string,
@@ -28,8 +44,14 @@ export async function sendSmtpMail(
   attachments: SmtpAttachment[] = [],
 ): Promise<void> {
   const port = cfg.port || 587;
-  const from = cfg.from || cfg.user || "monosip@localhost";
+  const from = oneLine(cfg.from || cfg.user || "monosip@localhost").replace(/[<>]/g, "");
   const useStartTls = port === 587 || port === 25;
+  // Port 465 is TLS from the first byte; talking plain SMTP to it just hangs.
+  const implicitTls = port === 465;
+
+  // SNI must be a hostname: Node throws when servername is an IP address, which
+  // made every TLS send to an SMTP host configured by IP fail.
+  const servername = net.isIP(cfg.host) ? undefined : cfg.host;
 
   const loaded: Array<{ filename: string; contentType: string; data: Buffer }> = [];
   for (const a of attachments) {
@@ -37,16 +59,25 @@ export async function sendSmtpMail(
     if (!data && a.path) data = await readFile(a.path);
     if (!data) continue;
     loaded.push({
-      filename: a.filename || path.basename(a.path ?? "attach.bin"),
-      contentType: a.contentType ?? "application/octet-stream",
+      filename: oneLine(a.filename || path.basename(a.path ?? "attach.bin")).replace(/"/g, ""),
+      contentType: oneLine(a.contentType ?? "application/octet-stream"),
       data,
     });
   }
 
   await new Promise<void>((resolve, reject) => {
-    const sock = net.connect({ host: cfg.host, port }, () => {
-      void run().catch(reject);
-    });
+    const onReady = () => {
+      void run().catch((e: unknown) => {
+        // Close the connection on a failed exchange: otherwise the socket stays
+        // open (and keeps the process alive) until the server gives up on it.
+        secure.destroy();
+        sock.destroy();
+        reject(e);
+      });
+    };
+    const sock: net.Socket = implicitTls
+      ? tls.connect({ host: cfg.host, port, servername, rejectUnauthorized: false }, onReady)
+      : net.connect({ host: cfg.host, port }, onReady);
     sock.setEncoding("utf8");
     sock.on("error", reject);
 
@@ -59,13 +90,20 @@ export async function sendSmtpMail(
 
     function readCode(): Promise<{ code: number; text: string }> {
       return new Promise((res, rej) => {
+        // Cleared once a reply arrives, so a finished send does not hold the
+        // event loop open for 20 s per command.
+        const timer = setTimeout(() => {
+          secure.off("data", onData);
+          rej(new Error("SMTP timeout"));
+        }, 20_000);
         const onData = (chunk: string) => {
           buf += chunk;
           const lines = buf.split(/\r?\n/);
-          buf = lines.pop() ?? "";
+          buf = lines.pop() as string; // split() always yields at least one element
           for (const line of lines) {
             const m = /^(\d{3})[ -]/.exec(line);
             if (m && !line.startsWith(`${m[1]}-`)) {
+              clearTimeout(timer);
               secure.off("data", onData);
               res({ code: Number(m[1]), text: line });
               return;
@@ -73,10 +111,6 @@ export async function sendSmtpMail(
           }
         };
         secure.on("data", onData);
-        setTimeout(() => {
-          secure.off("data", onData);
-          rej(new Error("SMTP timeout"));
-        }, 20_000);
       });
     }
 
@@ -95,11 +129,22 @@ export async function sendSmtpMail(
       if (useStartTls) {
         write("STARTTLS");
         await expect(220);
-        secure = tls.connect({ socket: sock, servername: cfg.host, rejectUnauthorized: false });
+        // Anything read before the handshake was sent in plain text; a MITM could
+        // have queued fake replies there for the encrypted session (CVE-2011-0411 class).
+        buf = "";
+        secure = tls.connect({ socket: sock, servername, rejectUnauthorized: false });
         secure.setEncoding("utf8");
+        // A server that stalls mid-handshake must not hang the send forever.
         await new Promise<void>((r, j) => {
-          (secure as tls.TLSSocket).once("secureConnect", () => r());
-          secure.once("error", j);
+          const timer = setTimeout(() => j(new Error("SMTP TLS handshake timeout")), 20_000);
+          (secure as tls.TLSSocket).once("secureConnect", () => {
+            clearTimeout(timer);
+            r();
+          });
+          secure.once("error", (e) => {
+            clearTimeout(timer);
+            j(e);
+          });
         });
         write(`EHLO monosip`);
         await expect(250);
@@ -116,7 +161,11 @@ export async function sendSmtpMail(
 
       write(`MAIL FROM:<${from}>`);
       await expect(250);
-      for (const addr of cfg.to.split(/[,;]/).map((s) => s.trim()).filter(Boolean)) {
+      const rcpts = cfg.to
+        .split(/[,;]/)
+        .map((s) => oneLine(s).replace(/[<>]/g, ""))
+        .filter(Boolean);
+      for (const addr of rcpts) {
         write(`RCPT TO:<${addr}>`);
         await expect([250, 251]);
       }
@@ -126,8 +175,9 @@ export async function sendSmtpMail(
       const boundary = `monosip_${Date.now().toString(36)}`;
       const headers = [
         `From: ${from}`,
-        `To: ${cfg.to}`,
-        `Subject: ${subject}`,
+        `To: ${rcpts.join(", ")}`,
+        `Subject: ${encodeHeader(subject)}`,
+        `Date: ${new Date().toUTCString().replace("GMT", "+0000")}`,
         "MIME-Version: 1.0",
       ];
 
@@ -137,7 +187,7 @@ export async function sendSmtpMail(
           ...headers,
           "Content-Type: text/plain; charset=utf-8",
           "",
-          body.replace(/^\./gm, ".."),
+          smtpBody(body),
           ".",
         ].join("\r\n");
       } else {
@@ -148,7 +198,7 @@ export async function sendSmtpMail(
           `--${boundary}`,
           "Content-Type: text/plain; charset=utf-8",
           "",
-          body.replace(/^\./gm, ".."),
+          smtpBody(body),
         ];
         for (const a of loaded) {
           chunks.push(

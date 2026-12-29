@@ -111,35 +111,41 @@ export function querySntp(
   const port = Number(portStr) || 123;
   return new Promise((resolve, reject) => {
     const sock = dgram.createSocket("udp4");
-    const timer = setTimeout(() => {
+    // Settle once: a late send error after the timeout (or a reply) must not
+    // close the socket a second time, which throws.
+    let settled = false;
+    const finish = (settle: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       sock.close();
-      reject(new Error(`no answer from ${server}`));
-    }, timeoutMs);
+      settle();
+    };
+    const timer = setTimeout(() => finish(() => reject(new Error(`no answer from ${server}`))), timeoutMs);
     const req = Buffer.alloc(48);
     req[0] = 0x23; // LI 0, version 4, mode 3 (client)
     let t1 = 0;
-    sock.once("error", (e) => {
-      clearTimeout(timer);
-      sock.close();
-      reject(e);
-    });
+    sock.once("error", (e) => finish(() => reject(e)));
     sock.once("message", (msg) => {
       const t4 = Date.now();
-      clearTimeout(timer);
-      sock.close();
-      if (msg.length < 48 || (msg[0] & 0x07) !== 4) {
-        reject(new Error(`bad NTP reply from ${server}`));
-        return;
-      }
-      resolve(sntpOffset(t1, readNtpTimestamp(msg, 32), readNtpTimestamp(msg, 40), t4));
+      finish(() => {
+        if (msg.length < 48 || (msg[0] & 0x07) !== 4) {
+          reject(new Error(`bad NTP reply from ${server}`));
+          return;
+        }
+        resolve(sntpOffset(t1, readNtpTimestamp(msg, 32), readNtpTimestamp(msg, 40), t4));
+      });
     });
     t1 = Date.now();
-    sock.send(req, port, host, (e) => {
-      if (!e) return;
-      clearTimeout(timer);
-      sock.close();
-      reject(e);
-    });
+    try {
+      sock.send(req, port, host, (e) => {
+        if (e) finish(() => reject(e));
+      });
+    } catch (e) {
+      // e.g. a port above 65535 throws here; without this the socket and the
+      // timer stayed open until the timeout.
+      finish(() => reject(e as Error));
+    }
   });
 }
 

@@ -14,7 +14,6 @@ export function isEmergencyNumber(dialed: string): boolean {
 /** Map dialed E.164 / 00xx to ISO country (common prefixes). */
 export function countryFromDialed(dialed: string): string | null {
   let n = dialed.replace(/\D/g, "");
-  if (dialed.startsWith("+")) n = dialed.replace(/\D/g, "");
   if (n.startsWith("00")) n = n.slice(2);
   if (n.startsWith("90") && (n.length === 12 || n.length === 13)) return "TR";
   const prefixes: Array<[string, string]> = [
@@ -166,8 +165,9 @@ export function matchDialPattern(dialed: string, pattern: string): boolean {
       if (ch === "X") re += "\\d";
       else if (ch === "Z") re += "[1-9]";
       else if (ch === "N") re += "[2-9]";
-      else if (ch === ".") re += "\\d*";
-      else if (ch === "!") re += "\\d+";
+      // Asterisk: "." is one or more characters, "!" is zero or more.
+      else if (ch === ".") re += "\\d+";
+      else if (ch === "!") re += "\\d*";
       else re += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     }
     re += "$";
@@ -217,6 +217,7 @@ export async function checkExtensionOutbound(
   const maxPerHour = settings.maxOutboundPerHour ?? 60;
   if (maxPerHour > 0 && callerExt) {
     const since = new Date(Date.now() - 3600_000);
+    // Aggregates without GROUP BY always return exactly one row.
     const [row] = await db
       .select({ c: sql<number>`count(*)::int` })
       .from(cdr)
@@ -227,7 +228,7 @@ export async function checkExtensionOutbound(
           gte(cdr.startedAt, since),
         ),
       );
-    if ((row?.c ?? 0) >= maxPerHour) {
+    if (row.c >= maxPerHour) {
       // Auto-suspend (DND) on abnormal frequency — plan: “dahiliyi durdurma”
       if (ext && !ext.dnd) {
         await db.update(extensions).set({ dnd: true, updatedAt: new Date() }).where(eq(extensions.id, ext.id));
@@ -266,7 +267,7 @@ export async function checkExtensionOutbound(
     .select({ sec: sql<number>`coalesce(sum(${cdr.billsec}),0)::int` })
     .from(cdr)
     .where(and(eq(cdr.direction, "outbound"), gte(cdr.startedAt, monthStart)));
-  if ((daily?.sec ?? 0) / 60 >= settings.dailySpendLimitMinutes) {
+  if (daily.sec / 60 >= settings.dailySpendLimitMinutes) {
     try {
       const { sendSmtpMail } = await import("./smtp.js");
       if (settings.smtpHost && settings.smtpTo) {
@@ -288,7 +289,7 @@ export async function checkExtensionOutbound(
     }
     return { ok: false, reason: "daily-spend" };
   }
-  if ((monthly?.sec ?? 0) / 60 >= settings.monthlySpendLimitMinutes) {
+  if (monthly.sec / 60 >= settings.monthlySpendLimitMinutes) {
     try {
       const { sendSmtpMail } = await import("./smtp.js");
       if (settings.smtpHost && settings.smtpTo) {
@@ -339,10 +340,10 @@ export async function checkExtensionOutbound(
             gte(cdr.startedAt, monthStart),
           ),
         );
-      if ((extDaily?.sec ?? 0) / 60 >= lim.dailyLimitMinutes) {
+      if (extDaily.sec / 60 >= lim.dailyLimitMinutes) {
         return { ok: false, reason: "ext-daily-spend" };
       }
-      if ((extMonthly?.sec ?? 0) / 60 >= lim.monthlyLimitMinutes) {
+      if (extMonthly.sec / 60 >= lim.monthlyLimitMinutes) {
         return { ok: false, reason: "ext-monthly-spend" };
       }
     }
@@ -368,7 +369,7 @@ export async function resolveOutboundDial(
     if (!matchDialPattern(dialed, route.pattern)) continue;
     let num = dialed.replace(/\D/g, "") || dialed;
     if (route.stripPrefix > 0) num = num.slice(route.stripPrefix);
-    num = `${route.prepend ?? ""}${num}`;
+    num = `${route.prepend}${num}`;
     const trunkIds = (route.trunkIds as string[]) ?? [];
     const endpoints: string[] = [];
     for (const tid of trunkIds) {

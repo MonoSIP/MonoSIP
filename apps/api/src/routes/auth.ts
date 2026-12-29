@@ -44,10 +44,10 @@ export async function authRoutes(app: FastifyInstance) {
     let banMinutes = 15;
     try {
       const s = await loadSecuritySettings();
-      maxRetry = s.securityLoginMaxRetry ?? 8;
-      banMinutes = s.securityLoginBanMinutes ?? 15;
+      maxRetry = s.securityLoginMaxRetry;
+      banMinutes = s.securityLoginBanMinutes;
       const { ipAllowed } = await import("../lib/ip-allowlist.js");
-      if (!ipAllowed(ip, s.adminIpAllowlist ?? [])) {
+      if (!ipAllowed(ip, s.adminIpAllowlist)) {
         return reply.code(403).send({ error: "Admin login not allowed from this IP" });
       }
     } catch {
@@ -83,7 +83,7 @@ export async function authRoutes(app: FastifyInstance) {
 
   app.post("/api/v1/admin/auth/totp/setup", async (req, reply) => {
     const actor = await requireAdmin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const secret = generateTotpSecret();
     await db
       .update(admins)
@@ -96,7 +96,7 @@ export async function authRoutes(app: FastifyInstance) {
 
   app.post("/api/v1/admin/auth/totp/enable", async (req, reply) => {
     const actor = await requireAdmin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const body = z.object({ code: z.string().min(6) }).parse(req.body);
     const [admin] = await db.select().from(admins).where(eq(admins.id, actor.id));
     if (!admin?.totpSecret || !verifyTotp(body.code, admin.totpSecret)) {
@@ -114,7 +114,7 @@ export async function authRoutes(app: FastifyInstance) {
 
   app.post("/api/v1/admin/auth/totp/disable", async (req, reply) => {
     const actor = await requireAdmin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const body = z.object({ code: z.string().min(6) }).parse(req.body);
     const [admin] = await db.select().from(admins).where(eq(admins.id, actor.id));
     if (!admin?.totpSecret || !verifyTotp(body.code, admin.totpSecret)) {
@@ -124,12 +124,20 @@ export async function authRoutes(app: FastifyInstance) {
       .update(admins)
       .set({ totpEnabled: false, totpSecret: null })
       .where(eq(admins.id, actor.id));
+    // Turning two-factor off weakens the account: it belongs in the audit log
+    // just as much as turning it on.
+    await writeAudit({
+      actor: actor as never,
+      action: "admin.totp_disable",
+      objectId: actor.id,
+      ip: req.ip,
+    });
     return { ok: true };
   });
 
   app.post("/api/v1/admin/auth/password", async (req, reply) => {
     const actor = await requireAdmin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const body = z
       .object({
         currentPassword: z.string().min(1),
@@ -167,27 +175,40 @@ export async function authRoutes(app: FastifyInstance) {
         ...(passwordChanged ? { passwordHash: scryptHash(body.newPassword!) } : {}),
       })
       .where(eq(admins.id, actor.id));
-    const token = getSessionToken(req);
+    // requireAdmin resolved the actor from this token, so it is always present.
+    const token = getSessionToken(req)!;
     await db.delete(sessions).where(
       and(
         eq(sessions.actorType, "admin"),
         eq(sessions.actorId, actor.id),
-        ...(token ? [ne(sessions.token, token)] : []),
+        ne(sessions.token, token),
       ),
     );
-    await writeAudit({
-      actor,
-      action: emailChanged ? "admin.email_change" : "admin.password_change",
-      objectId: actor.id,
-      after: emailChanged ? { email: nextEmail } : undefined,
-      ip: req.ip,
-    });
+    // One request may change both; each change gets its own audit entry so a
+    // password change is never hidden behind an email change.
+    if (emailChanged) {
+      await writeAudit({
+        actor,
+        action: "admin.email_change",
+        objectId: actor.id,
+        after: { email: nextEmail },
+        ip: req.ip,
+      });
+    }
+    if (passwordChanged) {
+      await writeAudit({
+        actor,
+        action: "admin.password_change",
+        objectId: actor.id,
+        ip: req.ip,
+      });
+    }
     return { ok: true };
   });
 
   app.get("/api/v1/admin/auth/totp/status", async (req, reply) => {
     const actor = await requireAdmin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const [admin] = await db.select().from(admins).where(eq(admins.id, actor.id));
     return { enabled: !!admin?.totpEnabled };
   });
@@ -204,9 +225,9 @@ export async function authRoutes(app: FastifyInstance) {
     let banMinutes = 15;
     try {
       const s = await loadSecuritySettings();
-      maxRetry = s.securityLoginMaxRetry ?? 8;
-      banMinutes = s.securityLoginBanMinutes ?? 15;
-      if (!ipAllowed(ip, s.portalIpAllowlist ?? [])) {
+      maxRetry = s.securityLoginMaxRetry;
+      banMinutes = s.securityLoginBanMinutes;
+      if (!ipAllowed(ip, s.portalIpAllowlist)) {
         return reply.code(403).send({ error: "Portal login not allowed from this IP" });
       }
     } catch {
@@ -240,17 +261,18 @@ export async function authRoutes(app: FastifyInstance) {
     // A session cookie from before the rename must end too
     const legacy = req.cookies?.[LEGACY_COOKIE];
     if (legacy && legacy !== token) await destroySession(legacy);
-    // Clear both flags: a Secure cookie and a plain-HTTP cookie are different
-    // to the browser, and a mismatch leaves the session in place.
+    // Clear with the same Secure flag the login set for this scheme. A reply
+    // carries one Set-Cookie per name (a second clearCookie replaces the first),
+    // and a browser ignores a Secure Set-Cookie on plain HTTP, so always sending
+    // the Secure variant left the cookie in place on HTTP-only deployments.
+    const { secure } = sessionCookie(req);
     for (const name of [COOKIE, LEGACY_COOKIE]) {
-      for (const secure of [false, true]) {
-        reply.clearCookie(name, {
-          path: "/",
-          httpOnly: true,
-          sameSite: "lax",
-          secure,
-        });
-      }
+      reply.clearCookie(name, {
+        path: "/",
+        httpOnly: true,
+        sameSite: "lax",
+        secure,
+      });
     }
     return { ok: true };
   });

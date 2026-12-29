@@ -35,6 +35,23 @@ const WidgetBody = z.object({
   enabled: z.boolean().optional(),
 });
 
+// PATCH must not inherit `allowedOrigins`' default: zod 4 applies a default
+// even inside .partial(), so a PATCH that omits the field would reset the
+// origin allowlist to [] (= any origin may embed the widget).
+const WidgetPatch = WidgetBody.extend({
+  allowedOrigins: z.array(z.string().max(255)).max(50),
+}).partial();
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+async function numberTaken(number: string, exceptId?: string): Promise<boolean> {
+  const rows = await db
+    .select({ id: webWidgets.id })
+    .from(webWidgets)
+    .where(eq(webWidgets.number, number));
+  return rows.some((r) => r.id !== exceptId);
+}
+
 function publicKey(): string {
   return `w_${randomBytes(6).toString("hex")}`;
 }
@@ -48,9 +65,18 @@ function todayUtc(): string {
 }
 
 const ipHits = new Map<string, { n: number; resetAt: number }>();
+/** Past this many tracked keys, expired windows are swept so a public endpoint hit from many IPs cannot grow the map forever. */
+const IP_HITS_SWEEP_AT = 5000;
 
-function rateOk(key: string, limit: number): boolean {
+/** Drop expired rate-limit windows. Exported for tests. */
+export function sweepIpHits(now = Date.now()): number {
+  for (const [k, v] of ipHits) if (v.resetAt < now) ipHits.delete(k);
+  return ipHits.size;
+}
+
+export function rateOk(key: string, limit: number): boolean {
   const now = Date.now();
+  if (ipHits.size >= IP_HITS_SWEEP_AT) sweepIpHits(now);
   const cur = ipHits.get(key);
   if (!cur || cur.resetAt < now) {
     ipHits.set(key, { n: 1, resetAt: now + 3600_000 });
@@ -96,8 +122,9 @@ async function dayCount(widgetId: string): Promise<number> {
 }
 
 function reqHost(req: { headers: Record<string, string | string[] | undefined>; hostname: string }) {
-  const xf = req.headers["x-forwarded-host"];
-  const raw = (Array.isArray(xf) ? xf[0] : xf) || req.hostname;
+  // Node's HTTP parser joins a repeated X-* header into one comma-separated string.
+  const xf = req.headers["x-forwarded-host"] as string | undefined;
+  const raw = xf || req.hostname;
   return String(raw).split(",")[0]?.trim().split(":")[0] || config.publicHost;
 }
 
@@ -135,14 +162,17 @@ export async function widgetRoutes(app: FastifyInstance) {
   // —— Admin CRUD ——
   app.get("/api/v1/admin/widgets", async (req, reply) => {
     const actor = await requireAdmin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     return db.select().from(webWidgets).orderBy(asc(webWidgets.createdAt));
   });
 
   app.post("/api/v1/admin/widgets", async (req, reply) => {
     const actor = await requireAdmin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const body = WidgetBody.parse(req.body);
+    if (await numberTaken(body.number)) {
+      return reply.code(409).send({ error: "Widget number already in use" });
+    }
     const [row] = await db
       .insert(webWidgets)
       .values({
@@ -175,10 +205,17 @@ export async function widgetRoutes(app: FastifyInstance) {
 
   app.patch("/api/v1/admin/widgets/:id", async (req, reply) => {
     const actor = await requireAdmin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const { id } = req.params as { id: string };
-    const body = WidgetBody.partial().parse(req.body);
-    const [row] = await db.update(webWidgets).set(body).where(eq(webWidgets.id, id)).returning();
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: "Not found" });
+    const body = WidgetPatch.parse(req.body);
+    if (body.number && (await numberTaken(body.number, id))) {
+      return reply.code(409).send({ error: "Widget number already in use" });
+    }
+    // An empty PATCH has nothing to set (drizzle rejects an empty SET).
+    const [row] = Object.keys(body).length
+      ? await db.update(webWidgets).set(body).where(eq(webWidgets.id, id)).returning()
+      : await db.select().from(webWidgets).where(eq(webWidgets.id, id));
     if (!row) return reply.code(404).send({ error: "Not found" });
     void import("../asterisk/config-writer.js").then(({ writeAsteriskConfig }) =>
       writeAsteriskConfig().catch(() => undefined),
@@ -188,8 +225,9 @@ export async function widgetRoutes(app: FastifyInstance) {
 
   app.delete("/api/v1/admin/widgets/:id", async (req, reply) => {
     const actor = await requireAdmin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: "Not found" });
     await db.delete(webWidgets).where(eq(webWidgets.id, id));
     void import("../asterisk/config-writer.js").then(({ writeAsteriskConfig }) =>
       writeAsteriskConfig().catch(() => undefined),
@@ -224,7 +262,7 @@ export async function widgetRoutes(app: FastifyInstance) {
         .code(403)
         .send({ error: "Origin not allowed" });
     }
-    return reply.header("Access-Control-Allow-Origin", origin || "*").send({
+    return reply.header("Access-Control-Allow-Origin", origin).send({
       name: w.name,
       number: w.number,
       buttonText: w.buttonText,
@@ -258,13 +296,13 @@ export async function widgetRoutes(app: FastifyInstance) {
     }
     if (!rateOk(`${w.id}:${ip}`, w.requestsPerIpHour)) {
       return reply
-        .header("Access-Control-Allow-Origin", origin || "*")
+        .header("Access-Control-Allow-Origin", origin)
         .code(429)
         .send({ error: "Too many requests" });
     }
     if (w.dailyLimit > 0 && (await dayCount(w.id)) >= w.dailyLimit) {
       return reply
-        .header("Access-Control-Allow-Origin", origin || "*")
+        .header("Access-Control-Allow-Origin", origin)
         .code(429)
         .send({ error: "Daily call limit reached" });
     }
@@ -275,7 +313,7 @@ export async function widgetRoutes(app: FastifyInstance) {
       .where(and(eq(widgetSessions.widgetId, w.id), gt(widgetSessions.expiresAt, new Date())));
     if (active.length >= w.maxConcurrent) {
       return reply
-        .header("Access-Control-Allow-Origin", origin || "*")
+        .header("Access-Control-Allow-Origin", origin)
         .code(503)
         .send({ error: "Busy — try again shortly" });
     }
@@ -288,7 +326,7 @@ export async function widgetRoutes(app: FastifyInstance) {
       sipUser,
       sipPassEnc: encrypt(sipPass),
       callerName: body.callerName ?? null,
-      origin: origin ?? null,
+      origin,
       expiresAt,
     });
 
@@ -316,7 +354,7 @@ export async function widgetRoutes(app: FastifyInstance) {
       config.sipWssUrl,
     );
 
-    return reply.header("Access-Control-Allow-Origin", origin || "*").send({
+    return reply.header("Access-Control-Allow-Origin", origin).send({
       extension: sipUser,
       password: sipPass,
       domain,
@@ -353,32 +391,40 @@ export async function widgetRoutes(app: FastifyInstance) {
     }
     if (!rateOk(`cb:${w.id}:${ip}`, w.requestsPerIpHour)) {
       return reply
-        .header("Access-Control-Allow-Origin", origin || "*")
+        .header("Access-Control-Allow-Origin", origin)
         .code(429)
         .send({ error: "Too many requests" });
     }
     if (w.dailyLimit > 0 && (await dayCount(w.id)) >= w.dailyLimit) {
       return reply
-        .header("Access-Control-Allow-Origin", origin || "*")
+        .header("Access-Control-Allow-Origin", origin)
         .code(429)
         .send({ error: "Daily call limit reached" });
     }
 
     const phone = body.phone.replace(/[^\d+]/g, "");
+    // The length check above runs on the raw input: "(((((((" or "90+555…"
+    // would otherwise reach the dialer as an empty or malformed Local/ number.
+    if (!/^\+?\d{7,20}$/.test(phone)) {
+      return reply
+        .header("Access-Control-Allow-Origin", origin)
+        .code(400)
+        .send({ error: "Invalid phone number" });
+    }
     const prefixes = (w.callbackPrefixes as string[]) ?? [];
     // No prefix list = dial anything the visitor types, which turns the widget
     // into an open dialer (toll fraud). Fail closed: a call-back widget must
     // declare which number prefixes it is allowed to ring.
     if (!prefixes.length) {
       return reply
-        .header("Access-Control-Allow-Origin", origin || "*")
+        .header("Access-Control-Allow-Origin", origin)
         .code(400)
         .send({ error: "Call-back number prefixes not configured" });
     }
     const ok = prefixes.some((p) => phone.replace(/^\+/, "").startsWith(p.replace(/^\+/, "")));
     if (!ok) {
       return reply
-        .header("Access-Control-Allow-Origin", origin || "*")
+        .header("Access-Control-Allow-Origin", origin)
         .code(400)
         .send({ error: "Number prefix not allowed" });
     }
@@ -393,28 +439,35 @@ export async function widgetRoutes(app: FastifyInstance) {
       timeout: "45",
       callerId: `${body.name || "Callback"} <${dialNum}>`,
     });
-    const res = await fetch(`${config.asterisk.ariUrl.replace(/\/$/, "")}/ari/channels?${params}`, {
-      method: "POST",
-      headers: {
-        Authorization:
-          "Basic " +
-          Buffer.from(`${config.asterisk.ariUser}:${config.asterisk.ariPassword}`).toString(
-            "base64",
-          ),
+    // A down/unreachable ARI rejects fetch(): that is the same "could not
+    // place the call" outcome as an ARI error status, not an internal 500.
+    const failure = await fetch(
+      `${config.asterisk.ariUrl.replace(/\/$/, "")}/ari/channels?${params}`,
+      {
+        method: "POST",
+        headers: {
+          Authorization:
+            "Basic " +
+            Buffer.from(`${config.asterisk.ariUser}:${config.asterisk.ariPassword}`).toString(
+              "base64",
+            ),
+        },
       },
-    });
-    if (!res.ok) {
-      const text = await res.text();
-      console.warn("[widget] callback originate failed", text);
+    ).then(
+      async (res) => (res.ok ? null : await res.text()),
+      (err: Error) => err.message,
+    );
+    if (failure !== null) {
+      console.warn("[widget] callback originate failed", failure);
       return reply
-        .header("Access-Control-Allow-Origin", origin || "*")
+        .header("Access-Control-Allow-Origin", origin)
         .code(502)
         .send({ error: "Could not place call-back" });
     }
 
     await bumpStat(w.id, "callbacks");
     return reply
-      .header("Access-Control-Allow-Origin", origin || "*")
+      .header("Access-Control-Allow-Origin", origin)
       .send({ ok: true, message: "We will call you shortly" });
   });
 }

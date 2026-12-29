@@ -153,13 +153,13 @@ async function collapseDuplicateVoicemails(extensionId: string): Promise<void> {
     groups.set(key, list);
   }
   for (const group of groups.values()) {
+    // Every group holds at least the row that created it.
     const [keep, ...extra] = group.sort((a, b) => {
       const rank = (caller: string | null) => (usableCaller(caller) ? 1 : 0);
       const byCaller = rank(b.caller) - rank(a.caller);
       if (byCaller !== 0) return byCaller;
       return a.at.getTime() - b.at.getTime();
-    });
-    if (!keep) continue;
+    }) as [typeof rows[number], ...typeof rows];
     const caller = usableCaller(keep.caller) ?? (await callerFromCdr(keep.filePath));
     if (caller && caller !== keep.caller) {
       await db.update(voicemails).set({ caller }).where(eq(voicemails.id, keep.id));

@@ -1,5 +1,5 @@
 import { SettingsSchema } from "@monosip/shared";
-import { eq } from "drizzle-orm";
+import { and, eq, gte, lt } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { cdr, callEvents, settings } from "../db/schema.js";
 import { sendSmtpMail } from "../lib/smtp.js";
@@ -37,28 +37,62 @@ function localYmd(d = new Date()): string {
   return `${y}-${m}-${day}`;
 }
 
+/**
+ * Local-time report window. The current period runs from the start of today
+ * (or of this month) with no end. `previous` is the last complete period —
+ * yesterday, or last month — which is what the 06:05 scheduled run reports:
+ * at that hour "today so far" holds six hours, and on the 1st "this month"
+ * holds those same six hours instead of the month that just ended.
+ */
+export function summaryWindow(
+  kind: "daily" | "monthly",
+  previous: boolean,
+  now = new Date(),
+): { since: Date; until: Date | null } {
+  const start = new Date(now);
+  start.setHours(0, 0, 0, 0);
+  if (kind === "monthly") start.setDate(1);
+  if (!previous) return { since: start, until: null };
+  const since = new Date(start);
+  if (kind === "daily") since.setDate(since.getDate() - 1);
+  else since.setMonth(since.getMonth() - 1);
+  return { since, until: start };
+}
+
 /** Daily/monthly summary — SMTP with CSV + PDF if configured, otherwise log-only. */
-export async function sendSummaryReport(kind: "daily" | "monthly" = "daily"): Promise<void> {
+export async function sendSummaryReport(
+  kind: "daily" | "monthly" = "daily",
+  opts: { previous?: boolean } = {},
+): Promise<void> {
   const [row] = await db.select().from(settings).where(eq(settings.id, 1));
   const s = SettingsSchema.parse(row?.data ?? {});
-  const since = new Date();
-  if (kind === "daily") since.setHours(0, 0, 0, 0);
-  else {
-    since.setDate(1);
-    since.setHours(0, 0, 0, 0);
-  }
+  const { since, until } = summaryWindow(kind, opts.previous ?? false);
 
-  const rows = await db.select().from(cdr);
-  const slice = rows.filter((c) => c.startedAt && c.startedAt >= since);
+  // Filter in SQL: the CDR / event tables grow without bound.
+  const slice = await db
+    .select()
+    .from(cdr)
+    .where(and(gte(cdr.startedAt, since), until ? lt(cdr.startedAt, until) : undefined));
   const answered = slice.filter((c) => c.disposition === "ANSWERED").length;
-  const missed = slice.filter((c) => c.disposition !== "ANSWERED").length;
-  const ivr = await db.select().from(callEvents);
-  const ivrHits = ivr.filter((e) => e.type === "ivr.dtmf" && e.at && e.at >= since).length;
+  const missed = slice.length - answered;
+  const ivrHits = (
+    await db
+      .select({ id: callEvents.id })
+      .from(callEvents)
+      .where(
+        and(
+          eq(callEvents.type, "ivr.dtmf"),
+          gte(callEvents.at, since),
+          until ? lt(callEvents.at, until) : undefined,
+        ),
+      )
+  ).length;
 
   const subject = `MonoSIP ${kind} summary`;
   const lines = [
     `MonoSIP ${kind} summary`,
     `Period start: ${since.toISOString()}`,
+    ...(until ? [`Period end: ${until.toISOString()}`] : []),
     `Total CDR: ${slice.length}`,
     `Answered: ${answered}`,
     `Missed/other: ${missed}`,
@@ -72,7 +106,7 @@ export async function sendSummaryReport(kind: "daily" | "monthly" = "daily"): Pr
     slice
       .map(
         (c) =>
-          `${c.callId},${c.startedAt?.toISOString() ?? ""},${c.direction},${c.caller},${c.callee},${c.disposition},${c.duration},${c.billsec}`,
+          `${c.callId},${c.startedAt.toISOString()},${c.direction},${c.caller},${c.callee},${c.disposition},${c.duration},${c.billsec}`,
       )
       .join("\n");
 
@@ -132,11 +166,15 @@ export function startSummaryEmailJob() {
     const day = new Date().getDate();
     if (lastDaily !== today) {
       lastDaily = today;
-      void sendSummaryReport("daily").catch((e) => console.warn("[report]", (e as Error).message));
+      void sendSummaryReport("daily", { previous: true }).catch((e) =>
+        console.warn("[report]", (e as Error).message),
+      );
     }
     if (day === 1 && lastMonthly !== today) {
       lastMonthly = today;
-      void sendSummaryReport("monthly").catch((e) => console.warn("[report]", (e as Error).message));
+      void sendSummaryReport("monthly", { previous: true }).catch((e) =>
+        console.warn("[report]", (e as Error).message),
+      );
     }
   };
 

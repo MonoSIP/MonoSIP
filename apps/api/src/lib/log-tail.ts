@@ -24,7 +24,7 @@ export function isCliConnectNoise(line: string): boolean {
 /** Complete lines from a growing buffer. The unfinished tail stays in `pending`. */
 export function consumeLines(pending: string, chunk: string): { pending: string; lines: string[] } {
   const parts = stripAnsi(pending + chunk).split("\n");
-  const rest = (parts.pop() ?? "").replace(/\r$/, "");
+  const rest = parts.pop()!.replace(/\r$/, "");
   const lines = parts
     .map((line) => line.replace(/\r$/, ""))
     .filter((line) => line.length > 0 && !isCliConnectNoise(line));
@@ -44,12 +44,15 @@ export async function readTail(
     return null;
   }
   const start = Math.max(0, size - maxBytes);
-  const length = size - start;
-  if (length === 0) return { lines: [], size };
+  if (size === start) return { lines: [], size };
+  // Read one byte before the window: when it is a newline the window starts on
+  // a whole line, which must be kept rather than dropped as a partial one.
+  const from = start > 0 ? start - 1 : 0;
+  const length = size - from;
   const fh = await open(file, "r");
   try {
     const buf = Buffer.alloc(length);
-    await fh.read(buf, 0, length, start);
+    await fh.read(buf, 0, length, from);
     let text = buf.toString("utf8");
     if (start > 0) {
       const cut = text.indexOf("\n");

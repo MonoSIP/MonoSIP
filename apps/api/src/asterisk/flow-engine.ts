@@ -3,6 +3,7 @@ import {
   compare,
   conditionLeft,
   expandTemplate,
+  getKeyMinDigits,
   jsonPath,
   nextNode,
   resolveMenuDigit,
@@ -116,6 +117,12 @@ export function validateFlow(flow: FlowJson): string[] {
       ]);
       if (!known.has(op)) {
         errors.push(`Condition node ${node.id} unknown op "${op}"`);
+      } else if (op === "regex") {
+        try {
+          new RegExp(String(data.value ?? ""));
+        } catch {
+          errors.push(`Condition node ${node.id} has an invalid regex`);
+        }
       }
     }
 
@@ -234,7 +241,8 @@ export async function simulateFlow(
     if (visited.has(visitKey) && node.type !== "menu") break;
     visited.add(visitKey);
 
-    const data = node.data as Record<string, unknown>;
+    // Drafts are stored unparsed: a node saved without data must not crash the simulator
+    const data = (node.data ?? {}) as Record<string, unknown>;
     let message = `Entered ${node.type}`;
     let handle: string | undefined;
 
@@ -265,12 +273,12 @@ export async function simulateFlow(
       }
       case "get_key": {
         const varName = String(data.name ?? data.variable ?? "digits").trim() || "digits";
-        const minDigits = Math.max(0, Number(data.minDigits ?? 1) || 1);
+        const minDigits = getKeyMinDigits(data.minDigits);
         const raw = (input.dtmfSequence ?? [])[dtmfIdx];
         if (raw !== undefined) dtmfIdx++;
         const digits =
           raw && raw !== "timeout" && raw !== "invalid" ? String(raw).replace(/[^0-9*]/g, "") : "";
-        if (!digits || digits.length < minDigits) {
+        if (digits.length < minDigits) {
           handle = "timeout";
           vars[varName] = digits;
           vars.dtmf = "";
@@ -329,10 +337,12 @@ export async function simulateFlow(
         message = `Condition ${left} ${op} ${right} => ${ok}`;
         break;
       }
-      case "set_var":
-        vars[String(data.name ?? "var")] = expandTemplate(String(data.value ?? ""), vars);
-        message = `Set ${String(data.name)}=${vars[String(data.name ?? "var")]}`;
+      case "set_var": {
+        const name = String(data.name ?? "var");
+        vars[name] = expandTemplate(String(data.value ?? ""), vars);
+        message = `Set ${name}=${String(vars[name])}`;
         break;
+      }
       case "language":
         vars.language = data.language ?? "en";
         message = `Language ${vars.language}`;

@@ -57,7 +57,7 @@ export async function getMediaReadiness(): Promise<MediaReadiness> {
     warnings.push({
       code: "rtp_udp_ports",
       en: "Softphone audio needs host UDP ports 10000–10100 published to this container. Add UDP 10000-10100, then set env MONOSIP_RTP_PUBLISHED=1.",
-      tr: "Softphone audio needs host UDP ports 10000–10100 published to this container. Add UDP 10000-10100, then set env MONOSIP_RTP_PUBLISHED=1.",
+      tr: "Softphone sesi için host UDP 10000–10100 portları bu konteynere publish edilmeli. UDP 10000-10100 ekleyip MONOSIP_RTP_PUBLISHED=1 verin.",
     });
   }
   if (embedded && isPublic && !trunkSipPublished) {

@@ -76,7 +76,7 @@ export async function writeMohAudioFile(
   const outName = `${base}.wav`;
   const outPath = path.join(dir, outName);
 
-  const ext = (originalName.split(".").pop() ?? "").toLowerCase();
+  const ext = originalName.split(".").pop()!.toLowerCase().replace(/[^\w]/g, "");
   const alreadyOkWav =
     (ext === "wav" || isLikelyWav(buf)) &&
     isLikelyWav(buf) &&

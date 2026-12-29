@@ -62,7 +62,12 @@ export async function asteriskWsProxyRoutes(app: FastifyInstance) {
       return;
     }
 
+    // Closing a still-CONNECTING upstream makes ws emit an "error" (handshake
+    // aborted). That is our own teardown, not an Asterisk failure, and must not
+    // count in the sip-diag error stats or overwrite the real last error.
+    let tearingDown = false;
     const closeBoth = (code?: number, reason?: string) => {
+      tearingDown = true;
       release();
       try {
         if (client.readyState === WebSocket.OPEN || client.readyState === WebSocket.CONNECTING) {
@@ -118,6 +123,7 @@ export async function asteriskWsProxyRoutes(app: FastifyInstance) {
       closeBoth();
     });
     upstream.on("error", (err) => {
+      if (tearingDown) return;
       app.log.warn({ err }, "asterisk-ws upstream error");
       proxyStats.upstreamErrors++;
       proxyStats.lastUpstreamError = `${new Date().toISOString()} ${err.message}`;

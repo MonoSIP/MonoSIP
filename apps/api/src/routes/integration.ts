@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
-import { and, desc, eq, gte, isNull, lte } from "drizzle-orm";
+import { and, desc, eq, gte, isNull, lt, lte } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "../db/client.js";
 import {
@@ -36,15 +36,14 @@ type KeyAuth =
   | { ok: false; status: 401 | 403 | 429; error: string };
 
 function presented(req: FastifyRequest): { key: string; barrier?: string } | null {
-  const headerKey = req.headers["x-api-key"];
-  const fromHeader = Array.isArray(headerKey) ? headerKey[0] : headerKey;
+  // Node's HTTP parser joins a repeated X-* header into one comma-separated string.
+  const fromHeader = req.headers["x-api-key"] as string | undefined;
   const bearer = req.headers.authorization?.startsWith("Bearer ")
     ? req.headers.authorization.slice(7).trim()
     : undefined;
   const key = (fromHeader ?? bearer)?.trim();
   if (!key) return null;
-  const headerBarrier = req.headers["x-api-barrier"];
-  const barrier = (Array.isArray(headerBarrier) ? headerBarrier[0] : headerBarrier)?.trim();
+  const barrier = (req.headers["x-api-barrier"] as string | undefined)?.trim();
   return { key, barrier: barrier || undefined };
 }
 
@@ -98,15 +97,12 @@ export async function integrationRoutes(app: FastifyInstance) {
       .parse(req.body);
     const { SettingsSchema } = await import("@monosip/shared");
     const { settings } = await import("../db/schema.js");
-    const { checkExtensionOutbound, isAnonymousCaller } = await import("../lib/call-policy.js");
+    const { checkExtensionOutbound } = await import("../lib/call-policy.js");
     const { isBlacklisted } = await import("../asterisk/routing.js");
     const [srow] = await db.select().from(settings).limit(1);
     const s = SettingsSchema.parse(srow?.data ?? {});
     if (await isBlacklisted(body.number, "outbound")) {
       return reply.code(403).send({ error: "Number blacklisted" });
-    }
-    if (isAnonymousCaller(body.number)) {
-      return reply.code(400).send({ error: "Invalid destination" });
     }
     const policy = await checkExtensionOutbound(body.extension, body.number, s);
     if (!policy.ok) {
@@ -142,7 +138,7 @@ export async function integrationRoutes(app: FastifyInstance) {
         limit: z.coerce.number().int().min(1).max(500).optional(),
         cursor: z.string().min(1).optional(),
       })
-      .parse(req.query ?? {});
+      .parse(req.query);
 
     const clauses = [];
     if (q.callId) clauses.push(eq(cdr.callId, q.callId));
@@ -157,8 +153,10 @@ export async function integrationRoutes(app: FastifyInstance) {
       if (!Number.isNaN(d.getTime())) clauses.push(lte(cdr.startedAt, d));
     }
     if (q.cursor) {
+      // The cursor is the last startedAt of the previous page: strictly older
+      // rows only, or that boundary row is served again on every page.
       const d = new Date(q.cursor);
-      if (!Number.isNaN(d.getTime())) clauses.push(lte(cdr.startedAt, d));
+      if (!Number.isNaN(d.getTime())) clauses.push(lt(cdr.startedAt, d));
     }
     const where = clauses.length ? and(...clauses) : undefined;
     const limit = q.limit ?? 200;
@@ -253,6 +251,9 @@ export async function integrationRoutes(app: FastifyInstance) {
     const authn = await authenticate(req, "recordings");
     if (!authn.ok) return reply.code(authn.status).send({ error: authn.error });
     const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) {
+      return reply.code(400).send({ error: "Invalid recording id (expected UUID)" });
+    }
     const [rec] = await db.select().from(recordings).where(eq(recordings.id, id));
     if (!rec || !existsSync(rec.filePath)) return reply.code(404).send({ error: "Not found" });
     reply.header("content-type", audioContentType(rec.filePath));

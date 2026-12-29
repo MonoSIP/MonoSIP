@@ -11,8 +11,26 @@ const SKIP_PREFIXES = [
 ];
 
 export function shouldSkipAdminIpGuard(url: string): boolean {
-  const path = url.split("?")[0] ?? url;
-  return SKIP_PREFIXES.some((p) => path === p || path.startsWith(p));
+  const path = url.split("?")[0];
+  // A prefix ending in "/" covers its subtree; any other entry is one exact path
+  // (so "/api/v1/admin/auth/login-anything" is still guarded).
+  return SKIP_PREFIXES.some((p) => path === p || (p.endsWith("/") ? path.startsWith(p) : path.startsWith(`${p}/`)));
+}
+
+/**
+ * The path the router matched. The raw URL is not enough: the router decodes
+ * percent-escapes, so `/api/v1/%61dmin/extensions` runs the admin handler while
+ * its raw URL does not start with `/api/v1/admin`.
+ */
+function guardedPath(req: FastifyRequest): string {
+  const raw = req.url.split("?")[0];
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    /* malformed escape: the router rejects it too, keep the raw path */
+  }
+  return req.routeOptions?.url ?? decoded;
 }
 
 /**
@@ -23,7 +41,7 @@ export async function enforceAdminIpAccess(
   req: FastifyRequest,
   reply: FastifyReply,
 ): Promise<boolean> {
-  const path = req.url.split("?")[0] ?? req.url;
+  const path = guardedPath(req);
   if (!path.startsWith("/api/v1/admin")) return true;
   if (shouldSkipAdminIpGuard(path)) return true;
 
@@ -34,7 +52,7 @@ export async function enforceAdminIpAccess(
       return false;
     }
     const s = await loadSecuritySettings();
-    if (!ipAllowed(ip, s.adminIpAllowlist ?? [])) {
+    if (!ipAllowed(ip, s.adminIpAllowlist)) {
       reply.code(403).send({ error: "Admin access not allowed from this IP" });
       return false;
     }

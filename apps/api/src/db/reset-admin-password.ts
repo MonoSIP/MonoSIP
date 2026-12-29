@@ -4,6 +4,7 @@ import { writeAudit } from "../lib/audit.js";
 import { scryptHash } from "../lib/crypto.js";
 import { db, pool } from "./client.js";
 import { admins, ipBans, sessions } from "./schema.js";
+import { isDirectRun, runCli } from "./cli-entry.js";
 
 /**
  * Lockout recovery: set every admin password to the fixed recovery value
@@ -13,7 +14,7 @@ import { admins, ipBans, sessions } from "./schema.js";
  * rows in ip_bans are cleared; the API process still keeps its own
  * in-memory counter until it restarts or the ban window ends.
  */
-async function resetAdminPassword() {
+export async function resetAdminPassword(): Promise<void> {
   const rows = await db.select().from(admins);
 
   if (rows.length === 0) {
@@ -85,13 +86,13 @@ async function resetAdminPassword() {
   console.log(
     "If the panel still says too many failed logins, restart the API so its in-memory ban counter drops.",
   );
-
-  await pool.end();
-  process.exit(0);
 }
 
-resetAdminPassword().catch(async (err) => {
-  console.error(err);
-  await pool.end().catch(() => undefined);
-  process.exit(1);
-});
+export async function main(): Promise<number> {
+  await resetAdminPassword();
+  await pool.end();
+  return 0;
+}
+
+/* v8 ignore next -- CLI entry: only runs when executed directly */
+if (isDirectRun(import.meta.url)) void runCli(main, { onError: () => pool.end() });

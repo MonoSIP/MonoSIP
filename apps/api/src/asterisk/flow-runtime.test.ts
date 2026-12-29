@@ -81,6 +81,7 @@ const chain = (rows?: unknown[]) => {
   const c: Record<string, unknown> = () => c;
   c.where = () => c;
   c.limit = () => c;
+  c.orderBy = () => c;
   c.then = (r: (v: unknown) => unknown) => r(rows ?? []);
   return c as never;
 };
@@ -1023,6 +1024,7 @@ describe("stasisStart — monosip-inbound branches", () => {
   });
 
   it("redirects a return-to-caller from a pending missed call", async () => {
+    dbState.tables["extensions"] = [{ number: "101" }, { number: "102" }];
     dbState.tables["missed_calls"] = [
       { number: "1000", target: "101", status: "pending", at: new Date() },
     ];
@@ -1037,6 +1039,7 @@ describe("stasisStart — monosip-inbound branches", () => {
   });
 
   it("falls back to the last outbound dial when nothing is pending", async () => {
+    dbState.tables["extensions"] = [{ number: "101" }, { number: "102" }];
     dbState.tables["missed_calls"] = [];
     dbState.tables["last_dial_attempts"] = [
       { number: "1000", extensionNumber: "102", at: new Date() },
@@ -1049,6 +1052,7 @@ describe("stasisStart — monosip-inbound branches", () => {
   });
 
   it("prefers the pending missed call over the last dial attempt", async () => {
+    dbState.tables["extensions"] = [{ number: "101" }, { number: "102" }];
     dbState.tables["missed_calls"] = [
       { number: "1000", target: "101", status: "pending", at: new Date() },
     ];
@@ -1096,6 +1100,7 @@ describe("stasisStart — monosip-inbound branches", () => {
   });
 
   it("uses the explicit caller argument over the channel caller", async () => {
+    dbState.tables["extensions"] = [{ number: "101" }, { number: "102" }];
     dbState.tables["missed_calls"] = [
       { number: "2000", target: "101", status: "pending", at: new Date() },
     ];

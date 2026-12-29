@@ -563,6 +563,13 @@ describe("ari.poll", () => {
     await expect(ari.chanspy(spy)).rejects.toThrow("Call channel no longer exists");
   });
 
+  it("snoops a target whose channel JSON has no name", async () => {
+    const routes = spyRoutes();
+    routes[1] = [/\/ari\/channels\/t1$/, () => json({ id: "t1" })];
+    routeFetch(routes);
+    await expect(ari.chanspy(spy)).resolves.toMatchObject({ snoopId: "sp-1", bridgeId: "br-1" });
+  });
+
   it("refuses to snoop a snoop helper channel", async () => {
     routeFetch([
       [/endpoints\/PJSIP\/101/, () => json({ state: "online" })],

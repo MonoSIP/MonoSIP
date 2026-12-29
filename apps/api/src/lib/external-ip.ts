@@ -23,10 +23,17 @@ type Cache = { at: number; result: ExternalIpResult };
 let cache: Cache | null = null;
 let inflight: Promise<ExternalIpResult> | null = null;
 const CACHE_MS = 5 * 60 * 1000;
+/**
+ * Bumped by clearExternalIpCache(). A discovery that started before a clear
+ * (e.g. before the STUN settings were saved) must not write its stale answer
+ * back into the cache or clear a newer in-flight discovery.
+ */
+let generation = 0;
 
 export function clearExternalIpCache(): void {
   cache = null;
   inflight = null;
+  generation++;
 }
 
 export async function loadStunSettings(): Promise<{ enabled: boolean; servers: string[] }> {
@@ -56,6 +63,11 @@ export async function resolveExternalIpDetailed(opts?: {
   // Boot races media-readiness + config-writer; share one discovery.
   if (!opts?.force && inflight) return inflight;
 
+  const gen = generation;
+  const remember = (result: ExternalIpResult): ExternalIpResult => {
+    if (gen === generation) cache = { at: Date.now(), result };
+    return result;
+  };
   const run = (async (): Promise<ExternalIpResult> => {
     const stun = await loadStunSettings();
     const envIp = (config.externalIp || "").trim();
@@ -68,8 +80,7 @@ export async function resolveExternalIpDetailed(opts?: {
         stunServers: stun.servers,
         stunEnabled: stun.enabled,
       };
-      cache = { at: Date.now(), result };
-      return result;
+      return remember(result);
     }
 
     if (stun.enabled) {
@@ -81,7 +92,7 @@ export async function resolveExternalIpDetailed(opts?: {
           stunServers: stun.servers,
           stunEnabled: stun.enabled,
         };
-        cache = { at: Date.now(), result };
+        remember(result);
         console.info(`[nat] EXTERNAL_IP via STUN: ${viaStun} (${stun.servers[0]})`);
         return result;
       }
@@ -98,8 +109,7 @@ export async function resolveExternalIpDetailed(opts?: {
             stunServers: stun.servers,
             stunEnabled: stun.enabled,
           };
-          cache = { at: Date.now(), result };
-          return result;
+          return remember(result);
         }
       } catch {
         /* fall through */
@@ -113,8 +123,7 @@ export async function resolveExternalIpDetailed(opts?: {
         stunServers: stun.servers,
         stunEnabled: stun.enabled,
       };
-      cache = { at: Date.now(), result };
-      return result;
+      return remember(result);
     }
 
     const result: ExternalIpResult = {
@@ -123,15 +132,15 @@ export async function resolveExternalIpDetailed(opts?: {
       stunServers: stun.servers,
       stunEnabled: stun.enabled,
     };
-    cache = { at: Date.now(), result };
-    return result;
+    return remember(result);
   })();
 
   if (!opts?.force) {
-    inflight = run.finally(() => {
-      inflight = null;
+    const shared: Promise<ExternalIpResult> = run.finally(() => {
+      if (inflight === shared) inflight = null;
     });
-    return inflight;
+    inflight = shared;
+    return shared;
   }
   return run;
 }

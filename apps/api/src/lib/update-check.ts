@@ -94,7 +94,7 @@ async function fetchLatestFromGitHub(current: string): Promise<UpdateStatus> {
     updateAvailable,
     releaseUrl: body.html_url || `https://github.com/${REPO}/releases/tag/v${latest}`,
     publishedAt: body.published_at ?? null,
-    name: body.name ?? (latest ? `v${latest}` : null),
+    name: body.name || `v${latest}`,
   };
 }
 

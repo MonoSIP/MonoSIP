@@ -1,4 +1,4 @@
-import { createPrivateKey } from "node:crypto";
+import { createPrivateKey, X509Certificate } from "node:crypto";
 import { mkdir, readFile, writeFile, access } from "node:fs/promises";
 import { join } from "node:path";
 import * as acme from "acme-client";
@@ -61,12 +61,28 @@ export async function readInstalledCertExpiry(): Promise<Date | null> {
   }
 }
 
+/**
+ * Expiry of the installed cert, but only when it is valid for `hostname`. The
+ * image ships a 10-year self-signed CN=localhost cert, and a cert issued for a
+ * previous hostname can still be on disk; treating either as "installed" made
+ * the renew job report ok and never request the real certificate.
+ */
+export async function readInstalledCertExpiryFor(hostname: string): Promise<Date | null> {
+  try {
+    const pem = await readFile(join(certsDir(), CERT_FILE), "utf8");
+    if (!new X509Certificate(pem).checkHost(hostname)) return null;
+    return readCertExpiry(pem);
+  } catch {
+    return null;
+  }
+}
+
 export async function getSslStatus(): Promise<SslStatusPayload> {
   const s = await loadSettings();
   // Prefer settings-tracked LE expiry; fall back to on-disk cert only when auto-SSL is on
   let exp: Date | null = s.sslExpiresAt ? new Date(s.sslExpiresAt) : null;
   if ((!exp || Number.isNaN(exp.getTime())) && s.autoSsl) {
-    exp = await readInstalledCertExpiry();
+    exp = await readInstalledCertExpiryFor(normalizeHostname(s.hostname ?? ""));
   }
   const daysRemaining =
     exp && !Number.isNaN(exp.getTime())
@@ -104,6 +120,17 @@ async function loadOrCreateAccountKey(): Promise<Buffer> {
   }
 }
 
+/** Message of whatever ACME threw; never throws itself (null, prototype-less objects). */
+function errorText(e: unknown): string {
+  const msg = (e as Error | null)?.message;
+  if (typeof msg === "string" && msg) return msg;
+  try {
+    return String(e);
+  } catch {
+    return "Unknown error";
+  }
+}
+
 function normalizeHostname(host: string): string {
   return host.trim().toLowerCase().replace(/\.$/, "");
 }
@@ -114,9 +141,17 @@ function normalizeHostname(host: string): string {
  */
 export async function issueOrRenewCertificate(opts?: {
   force?: boolean;
-}): Promise<{ ok: boolean; error?: string; expiresAt?: string }> {
+}): Promise<IssueResult> {
   if (busy) return { ok: false, error: "SSL job already running" };
   busy = true;
+  return issueOrRenewUnlocked(opts).finally(() => {
+    busy = false;
+  });
+}
+
+type IssueResult = { ok: boolean; error?: string; expiresAt?: string };
+
+async function issueOrRenewUnlocked(opts?: { force?: boolean }): Promise<IssueResult> {
   try {
     const s = await loadSettings();
     const hostname = normalizeHostname(s.hostname ?? "");
@@ -138,7 +173,7 @@ export async function issueOrRenewCertificate(opts?: {
       return { ok: false, error };
     }
 
-    const currentExp = await readInstalledCertExpiry();
+    const currentExp = await readInstalledCertExpiryFor(hostname);
     if (!opts?.force && currentExp && !needsRenewal(currentExp)) {
       await patchSettings({
         sslStatus: "ok",
@@ -176,7 +211,7 @@ export async function issueOrRenewCertificate(opts?: {
       });
     } catch (e) {
       // Account may already exist for this key
-      const msg = (e as Error).message ?? "";
+      const msg = (e as Error | null)?.message ?? "";
       if (!/already|exist|conflict/i.test(msg)) throw e;
     }
 
@@ -216,7 +251,7 @@ export async function issueOrRenewCertificate(opts?: {
     console.log(`[ssl] certificate installed for ${hostname}, expires ${exp.toISOString()}`);
     return { ok: true, expiresAt: exp.toISOString() };
   } catch (e) {
-    const error = (e as Error).message || String(e);
+    const error = errorText(e);
     console.warn("[ssl]", error);
     try {
       await patchSettings({
@@ -228,8 +263,6 @@ export async function issueOrRenewCertificate(opts?: {
       /* ignore */
     }
     return { ok: false, error };
-  } finally {
-    busy = false;
   }
 }
 
@@ -239,10 +272,12 @@ export async function checkAndRenewIfNeeded(): Promise<void> {
   if (!s.autoSsl) return;
   const hostname = normalizeHostname(s.hostname ?? "");
   if (!hostname || hostname === "localhost") return;
-  const exp = (await readInstalledCertExpiry()) ?? (s.sslExpiresAt ? new Date(s.sslExpiresAt) : null);
-  if (needsRenewal(exp)) {
+  // A cert on disk for another name (or the bundled self-signed one) does not count,
+  // and neither does the settings expiry then: it describes that other cert.
+  const exp = await readInstalledCertExpiryFor(hostname);
+  if (!exp || needsRenewal(exp)) {
     await issueOrRenewCertificate({ force: !exp });
-  } else if (exp) {
+  } else {
     await patchSettings({
       sslStatus: "ok",
       sslExpiresAt: exp.toISOString(),

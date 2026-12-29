@@ -202,12 +202,26 @@ export function singleFlight(fn: () => Promise<void>): () => Promise<void> {
  */
 const SAFE_SIP_USER = /^[A-Za-z0-9._+-]+$/;
 
-/** Quote a pjsip.conf value when it would break line parsing (; # space =). */
-export function pjsipConfValue(raw: string): string {
-  if (/[\s;#="\\]/.test(raw)) {
-    return `"${raw.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
-  }
-  return raw;
+/**
+ * Make a free-text value safe on one Asterisk .conf line. The config parser starts a
+ * comment at every unescaped `;` (quotes do not protect it) and only understands `\;`
+ * as an escape; it keeps double quotes literally, so quoting a password changed it.
+ * Line breaks would start a new (injected) option, so they are dropped.
+ */
+export function pjsipConfValue(raw: string | null | undefined): string {
+  return String(raw ?? "")
+    .replace(/[\r\n]+/g, "")
+    .replace(/;/g, "\\;");
+}
+
+/**
+ * A destination number written into the dialplan (Goto/Dial/Stasis argument).
+ * Forwarding targets come from the end-user portal as free text; anything beyond
+ * dial characters (`,` `)` `;` line breaks) would rewrite or inject dialplan.
+ * Returns "" when nothing dialable is left.
+ */
+export function dialToken(raw: string | null | undefined): string {
+  return String(raw ?? "").replace(/[^0-9A-Za-z+*#]/g, "");
 }
 
 /**
@@ -237,9 +251,9 @@ export function trunkCallerLines(trunk: {
   callerId?: string | null;
 }): string[] {
   const username = trunk.username?.trim() ?? "";
-  const fallback = username ? [`from_user=${username}`] : [];
+  const fallback = username ? [`from_user=${pjsipConfValue(username)}`] : [];
   const parsed = trunk.callerId?.trim() ? parseCallerId(trunk.callerId.trim()) : null;
-  if (parsed?.number) return [`from_user=${parsed.number}`];
+  if (parsed?.number) return [`from_user=${pjsipConfValue(parsed.number)}`];
   return fallback;
 }
 
@@ -248,7 +262,7 @@ export function trunkCliNameLines(endpointId: string, callerId?: string | null):
   const parsed = callerId?.trim() ? parseCallerId(callerId.trim()) : null;
   if (!parsed?.name) return [];
   return [
-    `exten => ${endpointId},1,Set(CALLERID(name)=${parsed.name.replace(/,/g, "\\,")})`,
+    `exten => ${endpointId},1,Set(CALLERID(name)=${pjsipConfValue(parsed.name.replace(/,/g, "\\,"))})`,
     " same => n,Return()",
   ];
 }
@@ -301,6 +315,16 @@ export function holdMusicSuggest(
   const name = String(raw ?? "").trim();
   if (name && !/[\r\n;]/.test(name) && classes.some((c) => c.name === name)) return name;
   return "default";
+}
+
+/**
+ * A hold-music class name that is safe as a musiconhold.conf section and as a
+ * dialplan argument (StartMusicOnHold(...), musicclass=). Admins name classes
+ * freely; "Jazz; lobby" cut the section header and the queue lines.
+ */
+export function safeMohClassName(name: string | null | undefined): string | null {
+  const n = String(name ?? "").trim();
+  return n && !/[\r\n;[\](),]/.test(n) ? n : null;
 }
 
 /** Which generated config files changed in this write. */
@@ -671,15 +695,16 @@ async function writeAsteriskConfigNow(): Promise<void> {
           .where(eq(extensions.id, ext.id));
         console.warn(`[config] re-keyed SIP secret for extension ${ext.number}`);
       } catch (e) {
+        // Keep the fresh random secret: the endpoint stays unregistrable until the
+        // next successful write, never open with a guessable password.
         console.warn(`[config] re-key failed for ${ext.number}:`, (e as Error).message);
-        secret = "changeme";
       }
     }
     // Desk phone registers as <number> (classic RTP). Softphone registers as <number>w (WebRTC).
     // One endpoint cannot do both — webrtc=yes forces DTLS/AVPF and silent Linksys/PAP2 media.
     const id = ext.number;
     const idW = webrtcEndpointId(id);
-    const display = (ext.name || id).replace(/"/g, "");
+    const display = pjsipConfValue((ext.name || id).replace(/"/g, ""));
     const aclLine = sipAclName ? [`acl=${sipAclName}`] : [];
     // Docker/NineDeploy: Asterisk's NIC is 172.x. Keep phone LANs out of
     // LOCAL_NETS when phones reach EXTERNAL_IP via Docker NAT — otherwise Via
@@ -727,7 +752,7 @@ async function writeAsteriskConfigNow(): Promise<void> {
       "type=auth",
       "auth_type=userpass",
       `username=${id}`,
-      `password=${secret}`,
+      `password=${pjsipConfValue(secret)}`,
       "",
       `[${id}]`,
       "type=aor",
@@ -755,7 +780,7 @@ async function writeAsteriskConfigNow(): Promise<void> {
       "type=auth",
       "auth_type=userpass",
       `username=${idW}`,
-      `password=${secret}`,
+      `password=${pjsipConfValue(secret)}`,
       "",
       `[${idW}]`,
       "type=aor",
@@ -798,13 +823,13 @@ async function writeAsteriskConfigNow(): Promise<void> {
         "rtp_timeout=60",
         `set_var=MONOSIP_WIDGET_NUM=${g.widgetNumber}`,
         `set_var=MONOSIP_WIDGET_MAX=${g.maxCallSeconds}`,
-        g.callerName ? `callerid="${g.callerName.replace(/"/g, "")}" <${id}>` : `callerid=Web <${id}>`,
+        g.callerName ? `callerid="${pjsipConfValue(g.callerName.replace(/"/g, ""))}" <${id}>` : `callerid=Web <${id}>`,
         "",
         `[${id}]`,
         "type=auth",
         "auth_type=userpass",
         `username=${id}`,
-        `password=${g.password}`,
+        `password=${pjsipConfValue(g.password)}`,
         "",
         `[${id}]`,
         "type=aor",
@@ -840,8 +865,8 @@ async function writeAsteriskConfigNow(): Promise<void> {
     const fromDomain = (trunk.fromDomain?.trim() || trunk.host).replace(/^sip:/i, "");
     const proxy = trunk.outboundProxy?.trim() || "";
     const contactUri = proxy
-      ? `sip:${proxy.includes(":") ? proxy : `${proxy}:${trunk.port}`}`
-      : `sip:${trunk.host}:${trunk.port}`;
+      ? `sip:${pjsipConfValue(proxy.includes(":") ? proxy : `${proxy}:${trunk.port}`)}`
+      : `sip:${pjsipConfValue(trunk.host)}:${trunk.port}`;
     const authId = `${id}_auth`;
     const doRegister =
       userpass && trunk.register !== false && Boolean(trunk.username) && Boolean(secret);
@@ -860,7 +885,7 @@ async function writeAsteriskConfigNow(): Promise<void> {
       ...(userpass && secret ? [`outbound_auth=${authId}`] : []),
       `aors=${id}`,
       `transport=${tport}`,
-      `from_domain=${fromDomain}`,
+      `from_domain=${pjsipConfValue(fromDomain)}`,
       ...trunkCallerLines(trunk),
       "direct_media=no",
       `moh_suggest=${holdMusic}`,
@@ -875,7 +900,7 @@ async function writeAsteriskConfigNow(): Promise<void> {
         `[${authId}]`,
         "type=auth",
         "auth_type=userpass",
-        `username=${trunk.username ?? ""}`,
+        `username=${pjsipConfValue(trunk.username)}`,
         `password=${pjsipConfValue(secret)}`,
         "",
       );
@@ -940,11 +965,12 @@ async function writeAsteriskConfigNow(): Promise<void> {
         `[${id}]`,
         "type=registration",
         `outbound_auth=${authId}`,
-        `server_uri=sip:${trunk.host}:${trunk.port}`,
-        `client_uri=sip:${trunk.username}@${fromDomain}`,
+        `server_uri=sip:${pjsipConfValue(trunk.host)}:${trunk.port}`,
+        `client_uri=sip:${pjsipConfValue(trunk.username)}@${pjsipConfValue(fromDomain)}`,
         // Without it the Contact user is "s" and inbound INVITEs arrive as sip:s@…,
         // which the DID pattern in from-trunk does not match (404).
-        ...(SAFE_SIP_USER.test(trunk.username ?? "") ? [`contact_user=${trunk.username}`] : []),
+        // doRegister implies a non-empty username
+        ...(SAFE_SIP_USER.test(String(trunk.username)) ? [`contact_user=${trunk.username}`] : []),
         // line= + endpoint=: inbound INVITEs that echo Contact;line= match this
         // trunk without relying only on identify DNS (Verimor / multi-IP ITSPs).
         "line=yes",
@@ -966,23 +992,29 @@ async function writeAsteriskConfigNow(): Promise<void> {
     if (!destType || destType === "hangup") return "Hangup()";
     if (destType === "extension" && destId) {
       const e = exts.find((x) => x.id === destId || x.number === destId);
-      return e ? `Goto(from-internal,${e.number},1)` : `Goto(from-internal,${destId},1)`;
+      const num = dialToken(e?.number ?? destId);
+      return num ? `Goto(from-internal,${num},1)` : "Hangup()";
+    }
+    if (destType === "external" && dialToken(destId)) {
+      // DestPicker offers "External number"; it used to fall through to Hangup().
+      return `Stasis(monosip-outbound,${dialToken(destId)})`;
     }
     if (destType === "queue" && destId) {
       const qq = qs.find((x) => x.id === destId || x.number === destId);
       return qq ? `Goto(from-internal,${qq.number},1)` : null;
     }
-    if (destType === "ring_group" && destId) {
+    if ((destType === "ring_group" || destType === "ringgroup") && destId) {
       const rg = rgs.find((x) => x.id === destId || x.number === destId);
       return rg ? `Goto(from-internal,${rg.number},1)` : null;
     }
     if (destType === "voicemail" && destId) {
       const e = exts.find((x) => x.id === destId || x.number === destId);
-      const num = e?.number ?? destId;
-      return `Goto(from-internal,*${num},1)`;
+      const num = dialToken(e?.number ?? destId);
+      return num ? `Goto(from-internal,*${num},1)` : "Hangup()";
     }
     if (destType === "flow" && destId) {
-      return `Stasis(monosip-flow,${destId})`;
+      const flowId = destId.replace(/[^0-9A-Za-z-]/g, "");
+      return flowId ? `Stasis(monosip-flow,${flowId})` : "Hangup()";
     }
     return "Hangup()";
   };
@@ -990,7 +1022,7 @@ async function writeAsteriskConfigNow(): Promise<void> {
   const queuesConf: string[] = ["; Auto-generated by MonoSIP", ""];
   for (const q of qs) {
     const empty = queueEmptyRules(Boolean(q.joinemptyDestType));
-    const mohClass = moh.find((m) => m.id === q.mohId)?.name ?? "default";
+    const mohClass = safeMohClassName(moh.find((m) => m.id === q.mohId)?.name) ?? "default";
     queuesConf.push(
       `[${q.number}]`,
       `strategy=${q.strategy}`,
@@ -1073,7 +1105,7 @@ async function writeAsteriskConfigNow(): Promise<void> {
     const num = (f.extensionNumber ?? "").trim();
     if (!/^\d{2,8}$/.test(num)) continue;
     extensionsConf.push(
-      `exten => ${num},1,NoOp(Flow ${f.name})`,
+      `exten => ${num},1,NoOp(Flow ${pjsipConfValue(f.name)})`,
       " same => n,Gosub(monosip-blacklist,s,1)",
       ` same => n,Stasis(monosip-flow,${f.id})`,
       ` same => n,Hangup()`,
@@ -1090,18 +1122,24 @@ async function writeAsteriskConfigNow(): Promise<void> {
     let dialTarget = dialExtensionTargets(ext.number);
     let ringSec = 20;
     let alwaysExternal: string | null = null;
+    // The secretary calling the boss must reach the boss, not ring their own phone.
+    let secretaryNumber: string | null = null;
+    const alwaysFwdNum = dialToken(
+      alwaysFwd?.destId ? (resolveExtensionNumber(alwaysFwd.destId, exts) ?? alwaysFwd.destId) : "",
+    );
+    const alwaysExtNum = dialToken(alwaysFwd?.destId);
     if (secs[0]) {
+      secretaryNumber = secs[0].number;
       dialTarget = dialExtensionTargets(secs[0].number);
-    } else if (alwaysFwd?.destType === "extension" && alwaysFwd.destId) {
-      const fwdNum = resolveExtensionNumber(alwaysFwd.destId, exts) ?? alwaysFwd.destId;
-      dialTarget = dialExtensionTargets(fwdNum);
+    } else if (alwaysFwd?.destType === "extension" && alwaysFwdNum) {
+      dialTarget = dialExtensionTargets(alwaysFwdNum);
       ringSec = alwaysFwd.ringSeconds;
     } else if (
       alwaysFwd?.destType === "external" &&
-      alwaysFwd.destId &&
+      alwaysExtNum &&
       ext.mobileForwardAllowed
     ) {
-      alwaysExternal = alwaysFwd.destId;
+      alwaysExternal = alwaysExtNum;
       ringSec = alwaysFwd.ringSeconds;
     }
     const noans = fwdRules.find(
@@ -1173,10 +1211,17 @@ async function writeAsteriskConfigNow(): Promise<void> {
         "cdr",
         `{"callId":"\${UNIQUEID}","caller":"\${MONOSIP_CID}","callee":"\${MONOSIP_CALLEE}","disposition":"\${DIALSTATUS}","billsec":\${MONOSIP_BILL},"duration":\${MONOSIP_DUR},"wait":"\${MONOSIP_WAIT}","direction":"internal","mos":"\${MONOSIP_MOS}","jitter":"\${MONOSIP_JIT}","packetLoss":"\${MONOSIP_LOSS}"}`,
       );
+      const dialArg = secretaryNumber ? "${MONOSIP_DIALTGT}" : dialTarget;
       extensionsConf.push(
         // Distinctive ring: short caller = internal, longer = external (desk phones use Alert-Info).
         // Escape ';' — bare ';' starts an Asterisk dialplan comment and truncates the Set().
         ` same => n,Set(MONOSIP_CALLEE=${ext.number})`,
+        ...(secretaryNumber
+          ? [
+              ` same => n,Set(MONOSIP_DIALTGT=${dialTarget})`,
+              ` same => n,ExecIf($["\${CALLERID(num)}" = "${secretaryNumber}"]?Set(MONOSIP_DIALTGT=${dialExtensionTargets(ext.number)}))`,
+            ]
+          : []),
         ` same => n,GotoIf($[\${LEN(\${CALLERID(num)})} > 5]?alerte)`,
         ` same => n,Set(PJSIP_HEADER(add,Alert-Info)=<http://127.0.0.1>\\;info=internal)`,
         ` same => n,Goto(dodial)`,
@@ -1187,9 +1232,9 @@ async function writeAsteriskConfigNow(): Promise<void> {
               ` same => n(dodial),GotoIf($["\${KVKK_DONE}" = "1"]?extdial)`,
               ` same => n,Set(__KVKK_DONE=1)`,
               kvkkPlaybackLine(kvkkPromptId),
-              ` same => n(extdial),Dial(${dialTarget},${ringSec},tT)`,
+              ` same => n(extdial),Dial(${dialArg},${ringSec},tT)`,
             ]
-          : [` same => n(dodial),Dial(${dialTarget},${ringSec},tT)`]),
+          : [` same => n(dodial),Dial(${dialArg},${ringSec},tT)`]),
         ...qosPrepLines(),
         // Ring time before answer (DIALEDTIME includes talk time)
         ` same => n,Set(MONOSIP_WAIT=\${IF($["\${DIALSTATUS}" = "ANSWER"]?$[\${MONOSIP_DUR} - \${MONOSIP_BILL}]:)})`,
@@ -1221,8 +1266,12 @@ async function writeAsteriskConfigNow(): Promise<void> {
       const cond =
         st === "NOANSWER" ? "noanswer" : st === "BUSY" ? "busy" : "chanunavail";
       const rule = fwdRules.find((f) => f.extensionId === ext.id && f.condition === cond);
-      if (rule?.destType === "extension" && rule.destId) {
-        const destNum = resolveExtensionNumber(rule.destId, exts) ?? rule.destId;
+      const destNum =
+        rule?.destType === "extension" && rule.destId
+          ? dialToken(resolveExtensionNumber(rule.destId, exts) ?? rule.destId)
+          : "";
+      const externalNum = rule?.destType === "external" ? dialToken(rule.destId) : "";
+      if (destNum) {
         // Max 5 hops + never visit same extension twice
         extensionsConf.push(
           `exten => s-${st}-${ext.number},1,Set(__FWDDEPTH=$[$\{IF($["$\{FWDDEPTH}"=""]?0:$\{FWDDEPTH})}+1])`,
@@ -1245,24 +1294,23 @@ async function writeAsteriskConfigNow(): Promise<void> {
         lines.push(` same => n,Goto(*${ext.number},1)`, "");
         extensionsConf.push(...lines);
       } else if (
-        rule?.destType === "external" &&
-        rule.destId &&
+        externalNum &&
         ext.mobileForwardAllowed
       ) {
         extensionsConf.push(
-          `exten => s-${st}-${ext.number},1,Set(MONOSIP_CALLEE=${rule.destId})`,
+          `exten => s-${st}-${ext.number},1,Set(MONOSIP_CALLEE=${externalNum})`,
           ` same => n,Set(MONOSIP_CID=\${CALLERID(num)})`,
           ` same => n,Set(CHANNEL(hangup_handler_push)=monosip-rec-hangup,s,1)`,
-          ` same => n,Stasis(monosip-outbound,${rule.destId})`,
+          ` same => n,Stasis(monosip-outbound,${externalNum})`,
           ` same => n,Hangup()`,
           "",
         );
-      } else if (rule?.destType === "queue" && rule.destId) {
-        const q = qs.find((x) => x.id === rule.destId || x.number === rule.destId);
-        extensionsConf.push(
-          `exten => s-${st}-${ext.number},1,Goto(${q?.number ?? rule.destId},1)`,
-          "",
-        );
+      } else if (
+        rule?.destType === "queue" &&
+        dialToken(qs.find((x) => x.id === rule.destId || x.number === rule.destId)?.number)
+      ) {
+        const q = qs.find((x) => x.id === rule.destId || x.number === rule.destId)!;
+        extensionsConf.push(`exten => s-${st}-${ext.number},1,Goto(${dialToken(q.number)},1)`, "");
       } else {
         const lines = [`exten => s-${st}-${ext.number},1,NoOp(${st} ${ext.number})`];
         if (st === "NOANSWER") lines.push(...missedCurl);
@@ -1270,6 +1318,13 @@ async function writeAsteriskConfigNow(): Promise<void> {
         extensionsConf.push(...lines);
       }
     }
+    // Dial() reports CONGESTION when the phone answers with an error (e.g. 503).
+    // Goto(s-CONGESTION-<ext>) had no target and dropped the caller with no
+    // forward or voicemail; treat it as unavailable.
+    extensionsConf.push(
+      `exten => s-CONGESTION-${ext.number},1,Goto(s-CHANUNAVAIL-${ext.number},1)`,
+      "",
+    );
   }
 
   extensionsConf.push(
@@ -1365,11 +1420,16 @@ async function writeAsteriskConfigNow(): Promise<void> {
       .filter((m) => m.ringGroupId === rg.id)
       .sort((a, b) => a.sortOrder - b.sortOrder)
       .map((m) => exts.find((e) => e.id === m.extensionId))
-      .filter(Boolean);
+      // DND members must not ring (the extension dialplan treats DND as busy;
+      // ring groups dialled PJSIP/<n> directly and bypassed it).
+      .filter((e) => e && !e.dnd);
+    // unansweredDest* is saved by the admin API; it was never applied and every
+    // unanswered ring group call was hung up.
+    const rgFailover = resolveQueueDest(rg.unansweredDestType, rg.unansweredDestId) ?? "Hangup()";
     if (rg.strategy === "linear" || rg.strategy === "sequence") {
       // Ring one-by-one until answer
       const lines = [
-        `exten => ${rg.number},1,NoOp(Ring group ${rg.name} linear)`,
+        `exten => ${rg.number},1,NoOp(Ring group ${pjsipConfValue(rg.name)} linear)`,
         " same => n,Gosub(monosip-blacklist,s,1)",
         ...(kvkkEnabled
           ? [
@@ -1384,12 +1444,12 @@ async function writeAsteriskConfigNow(): Promise<void> {
         lines.push(` same => n,Dial(${dialExtensionTargets(e!.number)},${rg.ringSeconds},tT)`);
         lines.push(` same => n,GotoIf($["\${DIALSTATUS}" = "ANSWER"]?rgdone)`);
       }
-      lines.push(` same => n(rgdone),Hangup()`, "");
+      lines.push(` same => n,${rgFailover}`, ` same => n(rgdone),Hangup()`, "");
       extensionsConf.push(...lines);
     } else {
       const dial = members.map((e) => dialExtensionTargets(e!.number)).join("&");
       extensionsConf.push(
-        `exten => ${rg.number},1,NoOp(Ring group ${rg.name})`,
+        `exten => ${rg.number},1,NoOp(Ring group ${pjsipConfValue(rg.name)})`,
         " same => n,Gosub(monosip-blacklist,s,1)",
         ...(kvkkEnabled
           ? [
@@ -1399,8 +1459,10 @@ async function writeAsteriskConfigNow(): Promise<void> {
               ` same => n(rgdial),NoOp(KVKK)`,
             ]
           : []),
-        ` same => n,Dial(${dial},${rg.ringSeconds},tT)`,
-        ` same => n,Hangup()`,
+        ...(dial ? [` same => n,Dial(${dial},${rg.ringSeconds},tT)`] : []),
+        ` same => n,GotoIf($["\${DIALSTATUS}" = "ANSWER"]?rgdone)`,
+        ` same => n,${rgFailover}`,
+        ` same => n(rgdone),Hangup()`,
         "",
       );
     }
@@ -1452,9 +1514,9 @@ async function writeAsteriskConfigNow(): Promise<void> {
     }
     qLang = queueLanguage(q.language, qLang);
     // Answer → MOH first → entry TTS → Queue (periodic position/holdtime while waiting)
-    const mohName = moh.find((m) => m.id === q.mohId)?.name ?? "default";
+    const mohName = safeMohClassName(moh.find((m) => m.id === q.mohId)?.name) ?? "default";
     const queueHead = [
-      `exten => ${q.number},1,NoOp(Queue ${q.name})`,
+      `exten => ${q.number},1,NoOp(Queue ${pjsipConfValue(q.name)})`,
       " same => n,Gosub(monosip-blacklist,s,1)",
       ` same => n,Answer()`,
       // Hangup handler `h` posts the CDR if the caller leaves before Queue() returns
@@ -1609,7 +1671,7 @@ async function writeAsteriskConfigNow(): Promise<void> {
     const widgets = await db.select().from(webWidgets).where(eq(webWidgets.enabled, true));
     for (const w of widgets) {
       extensionsConf.push(
-        `; widget ${w.publicKey} DID ${w.number} -> ${w.destType}:${w.destId ?? ""}`,
+        `; widget ${pjsipConfValue(w.publicKey)} DID ${pjsipConfValue(w.number)} -> ${pjsipConfValue(w.destType)}:${pjsipConfValue(w.destId)}`,
       );
     }
   } catch {
@@ -1619,6 +1681,11 @@ async function writeAsteriskConfigNow(): Promise<void> {
   extensionsConf.push(
     "[from-trunk]",
     "exten => _X.,1,NoOp(Inbound DID ${EXTEN})",
+    " same => n,Stasis(monosip-inbound,${EXTEN},${CALLERID(num)})",
+    " same => n,Hangup()",
+    // E.164 Request-URI (+90212…): "_X." never matches a leading "+", so these
+    // INVITEs were answered 404. Routing compares DIDs with and without "+".
+    "exten => _+X.,1,NoOp(Inbound DID ${EXTEN})",
     " same => n,Stasis(monosip-inbound,${EXTEN},${CALLERID(num)})",
     " same => n,Hangup()",
     // Request-URI user "s" (registration without a DID in Contact): take the DID from To.
@@ -1736,13 +1803,13 @@ async function writeAsteriskConfigNow(): Promise<void> {
 
   for (const route of inbound.sort((a, b) => a.priority - b.priority)) {
     extensionsConf.push(
-      `; inbound ${route.did} -> ${route.destType}:${route.destId ?? ""} caller=${route.callerPattern ?? "*"}`,
+      `; inbound ${pjsipConfValue(route.did)} -> ${pjsipConfValue(route.destType)}:${pjsipConfValue(route.destId)} caller=${pjsipConfValue(route.callerPattern ?? "*")}`,
     );
   }
 
   for (const route of outbound) {
     extensionsConf.push(
-      `; outbound ${route.name} pattern=${route.pattern} trunks=${JSON.stringify(route.trunkIds)}`,
+      `; outbound ${pjsipConfValue(route.name)} pattern=${pjsipConfValue(route.pattern)} trunks=${JSON.stringify(route.trunkIds)}`,
     );
   }
 
@@ -1766,7 +1833,12 @@ async function writeAsteriskConfigNow(): Promise<void> {
   await ensureDir(path.join(mohRoot, "default"));
   const seen = new Set<string>();
   for (const m of moh) {
-    const classDir = path.join(mohRoot, m.name.replace(/[^\w.-]/g, "_") || "default");
+    if (!safeMohClassName(m.name)) {
+      console.warn(`[config] hold music class ${JSON.stringify(m.name)} skipped: unsafe name`);
+      continue;
+    }
+    // safeMohClassName passed, so the name is non-empty and so is its sanitized form
+    const classDir = path.join(mohRoot, m.name.replace(/[^\w.-]/g, "_"));
     await ensureDir(classDir);
     mohConf.push(`[${m.name}]`, "mode=files", `directory=${classDir}`, "");
     seen.add(m.name);

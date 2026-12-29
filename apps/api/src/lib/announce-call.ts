@@ -37,7 +37,7 @@ const channelJobs = new Map<string, string>();
 let attached = false;
 
 function track(channelId: string): Live {
-  let finish = () => {};
+  let finish!: () => void;
   const wait = new Promise<false>((resolve) => {
     finish = () => resolve(false);
   });
@@ -53,8 +53,8 @@ function track(channelId: string): Live {
   return row;
 }
 
-function countOf(row: { n: number | string } | undefined): number {
-  return Number(row?.n ?? 0);
+function countOf(row: { n: number | string }): number {
+  return Number(row.n);
 }
 
 async function callCounts(keyId: string): Promise<{ recent: number; active: number }> {
@@ -173,7 +173,7 @@ export function attachAnnounceRuntime(): void {
 }
 
 function recordingCandidates(name: string): string[] {
-  const base = (name.split("/").pop() ?? name).replace(/\.wav$/, "");
+  const base = name.split("/").pop()!.replace(/\.wav$/, "");
   const file = `${base}.wav`;
   return [
     path.join(config.recordingsDir, file),
@@ -205,7 +205,7 @@ async function storeRecording(channelId: string, recName: string | null): Promis
     .insert(recordings)
     .values({ callId: channelId, filePath, duration, sizeBytes: size })
     .returning();
-  return row?.id ?? null;
+  return row.id;
 }
 
 /** Play the announcement on a channel that has just been answered into Stasis. */
@@ -259,7 +259,7 @@ export async function runAnnounceOnChannel(channelId: string, jobId: string): Pr
         });
         digits = `${buffered}${more}`.replace(/\D/g, "").slice(0, 16);
       } else {
-        digits = buffered;
+        digits = buffered.slice(0, 16);
       }
     }
 
@@ -274,6 +274,10 @@ export async function runAnnounceOnChannel(channelId: string, jobId: string): Pr
     }
     const recordingId = await storeRecording(channelId, recName);
     await finishAnnounce(jobId, result, recordingId);
+  } catch (e) {
+    // Never leave the job pending: it would hold a maxConcurrent slot for good.
+    await finishAnnounce(jobId, { ok: false, reason: "failed", digits: null }).catch(() => undefined);
+    throw e;
   } finally {
     live.delete(channelId);
     channelJobs.delete(channelId);
@@ -326,7 +330,8 @@ export async function placeAnnounceCall(key: KeyRow, body: AnnounceRequest): Pro
     })
     .returning();
 
-  const internal = extensionAnnounceEndpoint(extension?.number ?? null);
+  const extensionNumber = extension?.number ?? null;
+  const internal = extensionAnnounceEndpoint(extensionNumber);
   const route = internal ? null : await resolveOutboundDial(body.number);
   if (!internal && !route) {
     await finishAnnounce(job.id, { ok: false, reason: "failed", digits: null });
@@ -334,7 +339,7 @@ export async function placeAnnounceCall(key: KeyRow, body: AnnounceRequest): Pro
   }
 
   const targets = internal
-    ? [internal, extensionAnnounceWebRtcEndpoint(extension?.number ?? null)].filter(
+    ? [internal, extensionAnnounceWebRtcEndpoint(extensionNumber)].filter(
         (t): t is string => Boolean(t),
       )
     : [route!.trunkEndpoint, ...route!.fallbackEndpoints].map(

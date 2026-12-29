@@ -64,7 +64,8 @@ const TEMPLATE_FILTERS: Record<string, (v: string) => string> = {
       .replace(/İ/g, "i")
       .replace(/I/g, "ı")
       .toLocaleLowerCase("tr-TR")
-      .replace(/[çğıöşü]/g, (c) => ({ ç: "c", ğ: "g", ı: "i", ö: "o", ş: "s", ü: "u" })[c] ?? c)
+      // the class only matches keys of this map
+      .replace(/[çğıöşü]/g, (c) => ({ ç: "c", ğ: "g", ı: "i", ö: "o", ş: "s", ü: "u" })[c] as string)
       .normalize("NFD")
       .replace(/[\u0300-\u036f]/g, ""),
   tamsayi: (v) => {
@@ -90,13 +91,17 @@ TEMPLATE_FILTERS.round = TEMPLATE_FILTERS.tamsayi!;
 TEMPLATE_FILTERS.amount = TEMPLATE_FILTERS.tl!;
 
 export function expandTemplate(tpl: string, vars: Record<string, unknown>): string {
-  return String(tpl ?? "")
-    .replace(/\{\{(\w+)(?:\|(\w+))?\}\}/g, (_, k: string, f?: string) => {
-      const v = String(vars[k] ?? "");
+  // One pass over both forms: a value that itself contains "$name" (caller ID,
+  // API response) is inserted as-is, never expanded a second time.
+  return String(tpl ?? "").replace(
+    /\{\{(\w+)(?:\|(\w+))?\}\}|\$([A-Za-z_]\w*)/g,
+    (_, k: string | undefined, f: string | undefined, d: string | undefined) => {
+      if (d !== undefined) return String(vars[d] ?? "");
+      const v = String(vars[k!] ?? "");
       const fn = f ? TEMPLATE_FILTERS[f] : undefined;
       return fn ? fn(v) : v;
-    })
-    .replace(/\$([A-Za-z_]\w*)/g, (_, k: string) => String(vars[k] ?? ""));
+    },
+  );
 }
 
 /** Navigate to next node by sourceHandle (or label). */
@@ -169,7 +174,13 @@ export function compare(left: string, right: string, op: string): boolean {
     case "empty":
       return !left;
     case "regex":
-      return new RegExp(right).test(left);
+      // A pattern typed in the designer may not compile; that branch is "false",
+      // not a crashed call.
+      try {
+        return new RegExp(right).test(left);
+      } catch {
+        return false;
+      }
     case "area_code": {
       const digits = left.replace(/\D/g, "");
       let local = digits;
@@ -271,7 +282,7 @@ export function matchDirectoryExtension(
   const scored = all
     .map((e) => {
       const parts = e.name.trim().split(/\s+/);
-      const surname = parts[parts.length - 1] ?? e.name;
+      const surname = parts[parts.length - 1]; // split always yields at least one element
       const surKey = nameToKeypad(surname);
       const fullKey = nameToKeypad(e.name);
       let score = 0;
@@ -296,10 +307,10 @@ export function resolveMenuDigit(opts: {
   startIdx: number;
   retries?: number;
 }): { handle: string; nextIdx: number } {
-  const retries = Math.max(0, Math.min(5, opts.retries ?? 2));
+  const retries = Math.max(0, Math.min(5, Number(opts.retries ?? 2) || 0));
   let idx = opts.startIdx;
   let attempt = 0;
-  while (attempt <= retries) {
+  for (;;) {
     const raw = opts.digits[idx++];
     if (raw === undefined || raw === "timeout" || raw === "") {
       return { handle: "timeout", nextIdx: idx };
@@ -313,7 +324,16 @@ export function resolveMenuDigit(opts: {
       return { handle, nextIdx: idx };
     }
   }
-  return { handle: "timeout", nextIdx: idx };
+}
+
+/**
+ * get_key minimum digits. 0 is a real setting ("beep only": an empty entry
+ * continues on next); only a blank / missing / non-numeric value means the default 1.
+ */
+export function getKeyMinDigits(v: unknown): number {
+  if (v == null || (typeof v === "string" && v.trim() === "")) return 1;
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 1;
 }
 
 /** Encode/decode queue-callback place in missed_calls.callbackCallId while pending. */

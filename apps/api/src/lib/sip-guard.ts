@@ -23,11 +23,14 @@ export const SIP_GUARD_DEFAULTS = {
   banMs: 24 * 60 * 60_000,
 };
 
-/** "IPV4/UDP/160.119.71.252/5065" → "160.119.71.252" */
+/**
+ * "IPV4/UDP/160.119.71.252/5065" → "160.119.71.252". Asterisk writes IPv6 in
+ * URL form ("IPV6/UDP/[2001:db8::1]/5060"), so the brackets are dropped.
+ */
 export function parseRemoteAddress(raw: string | undefined): string | null {
   if (!raw) return null;
   const parts = raw.split("/");
-  const ip = parts.length >= 3 ? parts[2]! : raw;
+  const ip = (parts.length >= 3 ? parts[2]! : raw).replace(/^\[(.*)\]$/, "$1");
   return net.isIP(ip) ? ip : null;
 }
 
@@ -84,11 +87,18 @@ export function createSipGuard(opts: {
       hits.delete(ip);
       // Claim the address before awaiting: a fast flood keeps arriving meanwhile
       banned.set(ip, t + banMs);
-      if (await opts.isExempt(ip)) {
+      try {
+        if (await opts.isExempt(ip)) {
+          banned.delete(ip);
+          return false;
+        }
+        await opts.onBan(ip, recent.length);
+      } catch (e) {
+        // The ban was not recorded (DB down): release the claim so the next
+        // burst retries instead of the address being ignored for `banMs`.
         banned.delete(ip);
-        return false;
+        throw e;
       }
-      await opts.onBan(ip, recent.length);
       return true;
     },
     /** Forget an address (e.g. its ban was lifted in the panel). */

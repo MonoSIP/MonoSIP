@@ -33,6 +33,7 @@ export const cdrMetrics = {
 };
 
 const endedWebhookSent = new Set<string>();
+let endedWebhookCap = 50_000;
 
 function hydrateOpenFromRow(
   callId: string,
@@ -75,7 +76,7 @@ async function emitCallEndedOnce(
     return;
   }
   endedWebhookSent.add(callId);
-  if (endedWebhookSent.size > 50_000) {
+  if (endedWebhookSent.size > endedWebhookCap) {
     // Bound memory on long-lived processes; oldest semantics not required.
     endedWebhookSent.clear();
     endedWebhookSent.add(callId);
@@ -245,16 +246,21 @@ export async function cdrEnd(
   open.delete(callId);
 
   const endedAt = new Date();
-  const startedAt = mem?.startedAt ?? endedAt;
-  const answeredAt = mem?.answeredAt;
-  const wallClock = Math.max(0, Math.round((endedAt.getTime() - startedAt.getTime()) / 1000));
-  const billsec =
-    positiveSec(overrides?.billsec) ??
-    (answeredAt
-      ? Math.max(0, Math.round((endedAt.getTime() - answeredAt.getTime()) / 1000))
-      : 0);
-  // Never let a zero dialplan duration clobber wall-clock / talk time.
-  const duration = Math.max(positiveSec(overrides?.duration) ?? wallClock, billsec);
+  const timing = (startedAt: Date, answeredAt: Date | undefined) => {
+    const wallClock = Math.max(0, Math.round((endedAt.getTime() - startedAt.getTime()) / 1000));
+    const bill =
+      positiveSec(overrides?.billsec) ??
+      (answeredAt
+        ? Math.max(0, Math.round((endedAt.getTime() - answeredAt.getTime()) / 1000))
+        : 0);
+    // Never let a zero dialplan duration clobber wall-clock / talk time.
+    return { bill, dur: Math.max(positiveSec(overrides?.duration) ?? wallClock, bill) };
+  };
+  let answeredAt = mem?.answeredAt;
+  let { bill: billsec, dur: duration } = timing(mem?.startedAt ?? endedAt, answeredAt);
+  let caller = mem?.caller;
+  let callee = mem?.callee;
+  let direction = mem?.direction;
 
   let finalized = false;
   try {
@@ -270,10 +276,11 @@ export async function cdrEnd(
       // stayed 0 (dialplan posted duration=0 while billsec was enriched).
       if (row.endedAt && existingBill > 0) {
         if (existingDur === 0) {
-          const rowWall =
-            row.startedAt && row.endedAt
-              ? Math.max(0, Math.round((row.endedAt.getTime() - row.startedAt.getTime()) / 1000))
-              : 0;
+          // started_at is NOT NULL and this branch has endedAt.
+          const rowWall = Math.max(
+            0,
+            Math.round((row.endedAt.getTime() - row.startedAt.getTime()) / 1000),
+          );
           const fixedDur = Math.max(
             positiveSec(overrides?.duration) ?? 0,
             existingBill,
@@ -295,10 +302,10 @@ export async function cdrEnd(
       // Finished with billsec=0: allow dialplan finalize enrichment once.
       if (row.endedAt && existingBill === 0 && overrides && (overrides.billsec ?? 0) > 0) {
         const enrichBill = overrides.billsec!;
-        const rowWall =
-          row.startedAt && row.endedAt
-            ? Math.max(0, Math.round((row.endedAt.getTime() - row.startedAt.getTime()) / 1000))
-            : 0;
+        const rowWall = Math.max(
+          0,
+          Math.round((row.endedAt.getTime() - row.startedAt.getTime()) / 1000),
+        );
         const enrichDur = Math.max(
           positiveSec(overrides.duration) ?? 0,
           positiveSec(row.duration) ?? 0,
@@ -321,6 +328,17 @@ export async function cdrEnd(
       if (row.endedAt) {
         cdrMetrics.endNoopFinished++;
         return;
+      }
+
+      if (!mem) {
+        // Not opened by this process (API restart, or another call path opened it):
+        // the row holds the real start/answer times. Using "now" for both wrote an
+        // answered call as NOANSWER with zero duration.
+        answeredAt = row.answeredAt ?? undefined;
+        ({ bill: billsec, dur: duration } = timing(row.startedAt, answeredAt));
+        caller = row.caller ?? undefined;
+        callee = row.callee ?? undefined;
+        direction = row.direction;
       }
 
       await tx
@@ -346,9 +364,9 @@ export async function cdrEnd(
       disposition: disposition ?? (answeredAt || billsec > 0 ? "ANSWERED" : "NOANSWER"),
       billsec,
       duration,
-      caller: mem?.caller,
-      callee: mem?.callee,
-      direction: mem?.direction,
+      caller,
+      callee,
+      direction,
     });
   }
 
@@ -426,6 +444,11 @@ export function cdrOpenCount(): number {
 /** Reset process-local webhook dedupe (tests only). */
 export function __resetCdrWebhookDedupeForTests(): void {
   endedWebhookSent.clear();
+}
+
+/** Lower the dedupe memory bound (tests only); pass nothing to restore it. */
+export function __setCdrWebhookDedupeCapForTests(cap = 50_000): void {
+  endedWebhookCap = cap;
 }
 
 /** Snapshot for health / admin integrity. */

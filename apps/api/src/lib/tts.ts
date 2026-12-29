@@ -114,7 +114,7 @@ export async function synthesizeSpeechDetailed(
     engine = "edge";
   } else if (genderOrVoice.includes("-")) {
     voice = genderOrVoice;
-    engine = isEmaVoice(genderOrVoice) ? "ema" : "edge";
+    engine = "edge"; // EMA ids were matched above
   }
   if (config.ttsUrl) {
     // Edge sometimes answers one request with NoAudioReceived; a second try usually
@@ -433,7 +433,8 @@ export function extFromUpload(filename?: string | null, mime?: string | null, bu
 export function promptMediaUri(filePath: string | null | undefined, promptId?: string): string | null {
   // Prefer sound:monosip/<id> (works with Asterisk sounds path + symlink)
   if (promptId) {
-    const safeId = promptId.replace(/[^\w.-]/g, "");
+    // Same id rule as writePromptWav, so the URI names the file it wrote.
+    const safeId = promptId.replace(/[^\w.-]/g, "").slice(0, 64);
     if (safeId) return `sound:monosip/${safeId}`;
   }
   if (filePath) {

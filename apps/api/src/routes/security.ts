@@ -1,4 +1,5 @@
 import type { FastifyInstance } from "fastify";
+import { isIP } from "node:net";
 import { z } from "zod";
 import { eq } from "drizzle-orm";
 import { db } from "../db/client.js";
@@ -16,13 +17,35 @@ import { buildFirewallExport } from "../lib/firewall-export.js";
 import { requireInternalSecret } from "../lib/internal-auth.js";
 import { tryReloadAsterisk } from "../asterisk/config-writer.js";
 
+/**
+ * A ban is written verbatim into the Asterisk named ACL (`deny=<ip>`), so it
+ * must be a bare IPv4/IPv6 address or CIDR. Anything else (a hostname, a typo,
+ * an embedded newline) would break the ACL file or inject extra config lines.
+ */
+export function isIpOrCidr(value: string): boolean {
+  const [addr, prefix, ...rest] = value.split("/");
+  if (rest.length || !addr) return false;
+  const family = isIP(addr);
+  if (!family) return false;
+  if (prefix === undefined) return true;
+  if (!/^\d{1,3}$/.test(prefix)) return false;
+  return Number(prefix) <= (family === 4 ? 32 : 128);
+}
+
+const BanIp = z
+  .string()
+  .trim()
+  .min(3)
+  .max(64)
+  .refine(isIpOrCidr, { message: "Expected an IP address or CIDR" });
+
 export async function securityRoutes(app: FastifyInstance) {
   app.get("/api/v1/admin/security/bans", async (req, reply) => {
     const actor = await requireAdmin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const s = await loadSecuritySettings();
     const dbBans = await listActiveIpBans();
-    const memory = listMemoryBans(s.securityLoginMaxRetry ?? 8);
+    const memory = listMemoryBans(s.securityLoginMaxRetry);
     return {
       bans: dbBans,
       memoryBans: memory.map((m) => ({
@@ -36,10 +59,10 @@ export async function securityRoutes(app: FastifyInstance) {
 
   app.post("/api/v1/admin/security/bans", async (req, reply) => {
     const actor = await requireAdmin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const body = z
       .object({
-        ip: z.string().min(3).max(64),
+        ip: BanIp,
         reason: z.string().optional(),
         expiresMinutes: z.number().int().min(0).optional(),
       })
@@ -49,7 +72,7 @@ export async function securityRoutes(app: FastifyInstance) {
         ? new Date(Date.now() + body.expiresMinutes * 60_000)
         : null;
     const { id } = await upsertIpBan({
-      ip: body.ip.trim(),
+      ip: body.ip,
       source: "manual",
       reason: body.reason,
       expiresAt,
@@ -67,9 +90,10 @@ export async function securityRoutes(app: FastifyInstance) {
 
   app.delete("/api/v1/admin/security/bans/:id", async (req, reply) => {
     const actor = await requireAdmin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const { id } = req.params as { id: string };
-    const ok = await deactivateIpBan(id);
+    // ip_bans.id is a uuid column: a malformed id would surface as a 500 from Postgres.
+    const ok = z.string().uuid().safeParse(id).success && (await deactivateIpBan(id));
     if (!ok) return reply.code(404).send({ error: "Not found" });
     await writeAudit({
       actor: actor as never,
@@ -83,7 +107,7 @@ export async function securityRoutes(app: FastifyInstance) {
 
   app.get("/api/v1/admin/security/firewall-export", async (req, reply) => {
     const actor = await requireAdmin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const s = await loadSecuritySettings();
     const trks = await db.select().from(trunks).where(eq(trunks.enabled, true));
     const trunkHosts = trks.map((t) => t.host).filter(Boolean);
@@ -104,15 +128,15 @@ export async function securityRoutes(app: FastifyInstance) {
 
   app.get("/api/v1/admin/security/status", async (req, reply) => {
     const actor = await requireAdmin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const s = await loadSecuritySettings();
     return {
-      adminIpAllowlist: s.adminIpAllowlist ?? [],
-      portalIpAllowlist: s.portalIpAllowlist ?? [],
-      sipIpAllowlist: s.sipIpAllowlist ?? [],
-      sipIpDenylist: s.sipIpDenylist ?? [],
-      securityLoginMaxRetry: s.securityLoginMaxRetry ?? 8,
-      securityLoginBanMinutes: s.securityLoginBanMinutes ?? 15,
+      adminIpAllowlist: s.adminIpAllowlist,
+      portalIpAllowlist: s.portalIpAllowlist,
+      sipIpAllowlist: s.sipIpAllowlist,
+      sipIpDenylist: s.sipIpDenylist,
+      securityLoginMaxRetry: s.securityLoginMaxRetry,
+      securityLoginBanMinutes: s.securityLoginBanMinutes,
       fail2banHint:
         "Lab: docker compose --profile fail2ban up -d (mounts Asterisk log volume)",
       clientIp: req.ip,
@@ -124,7 +148,7 @@ export async function securityRoutes(app: FastifyInstance) {
     if (!requireInternalSecret(req, reply)) return;
     const body = z
       .object({
-        ip: z.string().min(3),
+        ip: BanIp,
         reason: z.string().optional(),
         bantime: z.coerce.number().int().optional(),
         jail: z.string().optional(),
@@ -135,7 +159,7 @@ export async function securityRoutes(app: FastifyInstance) {
         ? new Date(Date.now() + body.bantime * 1000)
         : new Date(Date.now() + 900_000);
     const { id } = await upsertIpBan({
-      ip: body.ip.trim(),
+      ip: body.ip,
       source: "fail2ban",
       reason: body.reason ?? body.jail ?? "fail2ban",
       expiresAt,
@@ -147,7 +171,7 @@ export async function securityRoutes(app: FastifyInstance) {
   /** After security settings change, rewrite Asterisk ACL */
   app.post("/api/v1/admin/security/apply-sip-acl", async (req, reply) => {
     const actor = await requireAdmin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const ok = await tryReloadAsterisk();
     await writeAudit({
       actor: actor as never,

@@ -22,7 +22,7 @@ export async function pruneExpiredSessions(): Promise<number> {
 export async function runRecordingRetention(): Promise<number> {
   const [row] = await db.select().from(settings).where(eq(settings.id, 1));
   const s = SettingsSchema.parse(row?.data ?? {});
-  const months = s.recordingRetentionMonths ?? 12;
+  const months = s.recordingRetentionMonths; // schema default: 12
   const cutoff = new Date();
   cutoff.setMonth(cutoff.getMonth() - months);
 

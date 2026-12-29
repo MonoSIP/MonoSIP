@@ -28,7 +28,8 @@ export async function processQueueCallbacks(): Promise<number> {
   const claimedQueues = new Set<string>();
 
   for (const row of rows) {
-    const queueNumber = (row.target ?? "").replace(/^qcb:/, "");
+    // the filter above kept only "qcb:…" targets
+    const queueNumber = String(row.target).replace(/^qcb:/, "");
     if (!queueNumber || claimedQueues.has(queueNumber)) continue;
 
     const qs = await db.select().from(queues).where(eq(queues.number, queueNumber));
@@ -47,7 +48,13 @@ export async function processQueueCallbacks(): Promise<number> {
       .update(missedCalls)
       .set({ status: "calling", callbackCallId: null })
       .where(eq(missedCalls.id, row.id));
-    const channelId = await originateQueueCallback(queueNumber, row.number);
+    // The row is already "calling": an originate that throws (Asterisk
+    // restarting, network drop) must put it back to pending, or the caller
+    // is never called back and every later row in this run is skipped too.
+    const channelId = await originateQueueCallback(queueNumber, row.number).catch((e) => {
+      console.warn("[qcb] originate error", (e as Error).message);
+      return null;
+    });
     await db
       .update(missedCalls)
       .set({

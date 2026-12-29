@@ -17,13 +17,16 @@ const ATTR_XOR_MAPPED = 0x0020;
 export function parseStunHostPort(raw: string): { host: string; port: number } | null {
   let s = raw.trim();
   if (!s) return null;
-  s = s.replace(/^stuns?:/i, "");
+  // "stun:host:port" and the URL-style "stun://host:port" both mean host:port;
+  // stripping only "stun:" left "//host" as the host name.
+  s = s.replace(/^stuns?:(\/\/)?/i, "");
+  if (!s) return null;
   if (s.includes("://")) {
     try {
-      const u = new URL(s.includes("://") ? s : `stun://${s}`);
+      const u = new URL(s);
       const host = u.hostname;
       const port = u.port ? Number(u.port) : 3478;
-      if (!host || !Number.isFinite(port)) return null;
+      if (!host) return null;
       return { host, port };
     } catch {
       return null;
@@ -31,7 +34,10 @@ export function parseStunHostPort(raw: string): { host: string; port: number } |
   }
   const idx = s.lastIndexOf(":");
   if (idx > 0 && /^\d+$/.test(s.slice(idx + 1))) {
-    return { host: s.slice(0, idx), port: Number(s.slice(idx + 1)) };
+    const port = Number(s.slice(idx + 1));
+    // dgram.send() throws on a port outside 1–65535 instead of failing the query.
+    if (port < 1 || port > 65535) return null;
+    return { host: s.slice(0, idx), port };
   }
   return { host: s, port: 3478 };
 }
@@ -98,11 +104,8 @@ export function stunQueryIpv4(host: string, port: number, timeoutMs = 2500): Pro
       if (done) return;
       done = true;
       clearTimeout(timer);
-      try {
-        sock.close();
-      } catch {
-        /* ignore */
-      }
+      // `done` guarantees a single close, so close() cannot hit a closed socket.
+      sock.close();
       resolve(ip);
     };
     const timer = setTimeout(() => finish(null), timeoutMs);
@@ -111,9 +114,14 @@ export function stunQueryIpv4(host: string, port: number, timeoutMs = 2500): Pro
       const ip = parseStunMappedIpv4(msg, txId);
       if (ip) finish(ip);
     });
-    sock.send(req, port, host, (err) => {
-      if (err) finish(null);
-    });
+    try {
+      sock.send(req, port, host, (err) => {
+        if (err) finish(null);
+      });
+    } catch {
+      // Synchronous throw (bad port / closed socket): fail this server only.
+      finish(null);
+    }
   });
 }
 
@@ -127,12 +135,9 @@ export async function discoverPublicIpv4ViaStun(
   for (const raw of servers) {
     const hp = parseStunHostPort(raw);
     if (!hp) continue;
-    try {
-      const ip = await stunQueryIpv4(hp.host, hp.port);
-      if (ip && !isPrivateOrLocalIpv4(ip)) return ip;
-    } catch {
-      /* next server */
-    }
+    // stunQueryIpv4 never rejects: every failure resolves null.
+    const ip = await stunQueryIpv4(hp.host, hp.port);
+    if (ip && !isPrivateOrLocalIpv4(ip)) return ip;
   }
   return null;
 }

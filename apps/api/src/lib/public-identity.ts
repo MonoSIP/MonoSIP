@@ -75,8 +75,22 @@ export function adoptPublicIdentityFromHost(rawHost: string | undefined): void {
     ?.trim();
   if (!host || isInternalHost(host)) return;
 
+  // An operator-set PUBLIC_HOST wins: only the SIP domain was missing, and a
+  // request's Host header (client-controlled) must not replace a configured host.
+  if (!isLocalHost(config.publicHost)) {
+    adoptIdentity(config.publicHost.trim());
+    return;
+  }
+  adoptIdentity(host);
+}
+
+function adoptIdentity(host: string): void {
   config.publicHost = host;
-  if (isLocalHost(config.publicUrl.replace(/^https?:\/\//i, "").split("/")[0] ?? "localhost")) {
+  // Host part of the URL without its port ("https://localhost:8443" is local too).
+  const urlHost = config.publicUrl.replace(/^https?:\/\//i, "").split("/")[0]
+    .replace(/:\d+$/, "")
+    .replace(/^\[|\]$/g, "");
+  if (isLocalHost(urlHost)) {
     config.publicUrl = `https://${host}`;
   }
   if (isLocalHost(config.sipDomain)) {

@@ -1,8 +1,20 @@
 import type { Settings } from "@monosip/shared";
 import { config } from "../config.js";
 
+/**
+ * Address / CIDR / host entries only. The output is pasted into a root shell
+ * (ufw) or loaded by nft, so an entry carrying spaces, quotes or a newline
+ * must not reach it as extra commands.
+ */
+const SAFE_ENTRY = /^[0-9a-z.:/_-]+$/i;
+
 function lines(list: string[]): string[] {
-  return list.map((s) => s.trim()).filter(Boolean);
+  return list.map((s) => String(s).trim()).filter((s) => s && SAFE_ENTRY.test(s));
+}
+
+/** nftables matches IPv4 with `ip saddr` and IPv6 with `ip6 saddr`. */
+function nftSaddr(cidr: string): string {
+  return `${cidr.includes(":") ? "ip6" : "ip"} saddr ${cidr}`;
 }
 
 /** Generate nftables-oriented snippet for host harden-firewall.sh / ops. */
@@ -15,8 +27,8 @@ export function buildFirewallExport(opts: {
     ...new Set([
       ...lines(opts.settings.sipIpAllowlist ?? []),
       ...lines(opts.settings.adminIpAllowlist ?? []),
-      ...localNets,
-      ...opts.trunkHosts,
+      ...lines(localNets),
+      ...lines(opts.trunkHosts),
     ]),
   ];
   const sipDeny = lines(opts.settings.sipIpDenylist ?? []);
@@ -28,12 +40,12 @@ export function buildFirewallExport(opts: {
       : sipAllow
           .map(
             (cidr) =>
-              `  ip saddr ${cidr} tcp dport 5060 accept\n  ip saddr ${cidr} udp dport 5060 accept\n  ip saddr ${cidr} udp dport 10000-10100 accept`,
+              `  ${nftSaddr(cidr)} tcp dport 5060 accept\n  ${nftSaddr(cidr)} udp dport 5060 accept\n  ${nftSaddr(cidr)} udp dport 10000-10100 accept`,
           )
           .join("\n") + "\n";
 
   const nftDeny = sipDeny
-    .map((cidr) => `  ip saddr ${cidr} drop comment "monosip-sip-deny"`)
+    .map((cidr) => `  ${nftSaddr(cidr)} drop comment "monosip-sip-deny"`)
     .join("\n");
 
   const nftables = `# MonoSIP firewall export — review before apply

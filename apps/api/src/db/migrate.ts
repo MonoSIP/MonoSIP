@@ -4,8 +4,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { config } from "../config.js";
+import { isDirectRun, runCli } from "./cli-entry.js";
 
-async function main() {
+/** Apply pending Drizzle migrations to DATABASE_URL. */
+export async function main(): Promise<void> {
   const pool = new pg.Pool({ connectionString: config.databaseUrl });
   const db = drizzle(pool);
   const migrationsFolder = path.join(path.dirname(fileURLToPath(import.meta.url)), "../../drizzle");
@@ -15,7 +17,5 @@ async function main() {
   await pool.end();
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+/* v8 ignore next -- CLI entry: only runs when executed directly */
+if (isDirectRun(import.meta.url)) void runCli(main);

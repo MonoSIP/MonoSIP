@@ -23,11 +23,9 @@ export function probeAsteriskSipWs(ariUrl: string, timeoutMs = 4000): Promise<Si
     const done = (error?: string) => {
       clearTimeout(timer);
       if (error && !result.error) result.error = error;
-      try {
-        ws?.close();
-      } catch {
-        /* ignore */
-      }
+      // ws.close() never throws: on a socket still connecting it aborts the
+      // handshake (reported through "error", which lands here again as a no-op).
+      ws?.close();
       resolve(result);
     };
     const timer = setTimeout(
@@ -61,7 +59,7 @@ export function probeAsteriskSipWs(ariUrl: string, timeoutMs = 4000): Promise<Si
     });
     ws.on("message", (data) => {
       result.responseMs = Date.now() - started;
-      result.firstLine = String(data).split("\r\n")[0] ?? null;
+      result.firstLine = String(data).split("\r\n")[0];
       done();
     });
     ws.on("error", (err) => done(err.message));

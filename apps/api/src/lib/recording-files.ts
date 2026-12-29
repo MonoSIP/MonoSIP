@@ -56,13 +56,18 @@ export function wavDurationSeconds(filePath: string): number {
           sampleRate = fmt.readUInt32LE(4) || 8000;
           bits = fmt.readUInt16LE(14) || 16;
         } else if (id === "data") {
-          dataSize = size;
+          // Asterisk leaves the data size at 0 (or past EOF) when it did not close
+          // the file cleanly; repairWavHeader() fixes that for playback. Measure the
+          // bytes that are really there, or the boot purge deletes a real call.
+          const available = st.size - (offset + 8);
+          dataSize = size === 0 || size > available ? available : size;
           break;
         }
         offset += 8 + size + (size % 2); // word-align
       }
       const bytesPerSec = sampleRate * channels * Math.max(1, bits / 8);
-      if (bytesPerSec <= 0 || dataSize <= 0) return 0;
+      // sampleRate, channels and bytes/sample all fall back to ≥1, so bytesPerSec > 0.
+      if (dataSize <= 0) return 0;
       return Math.floor(dataSize / bytesPerSec);
     } finally {
       closeSync(fd);
@@ -80,9 +85,7 @@ export function deleteRecordingFile(filePath: string): void {
     /* ignore */
   }
   // Also try the sibling path on the shared volume
-  const alt = filePath.includes("/data/recordings/")
-    ? filePath.replace("/data/recordings/", "/var/spool/asterisk/recording/")
-    : filePath.replace("/var/spool/asterisk/recording/", "/data/recordings/");
+  const alt = siblingRecordingPath(filePath);
   if (alt !== filePath) {
     try {
       if (existsSync(alt)) unlinkSync(alt);
@@ -111,30 +114,36 @@ export function locatedRecording(filePath: string): { path: string; size: number
   return null;
 }
 
+/**
+ * Re-measure one recording row from its file. A keepable clip gets its real
+ * duration/size and the /data/recordings path stored; an empty or too-short one
+ * loses its file and row. Returns true when it was discarded.
+ */
+async function keepOrDiscardRecording(rec: typeof recordings.$inferSelect): Promise<boolean> {
+  const found = locatedRecording(rec.filePath);
+  const dur = Math.max(rec.duration ?? 0, found ? wavDurationSeconds(found.path) : 0);
+  const size = Math.max(rec.sizeBytes ?? 0, found?.size ?? 0);
+  // IVR rows are inserted with duration 0 and size 0 before the wav is measured.
+  // Keep them only when the file itself has enough audio.
+  if (isKeepableRecording({ durationSec: dur, sizeBytes: size })) {
+    const stored = found ? found.path.replace("/var/spool/asterisk/recording/", "/data/recordings/") : rec.filePath;
+    await db
+      .update(recordings)
+      .set({ duration: dur, sizeBytes: size, filePath: stored })
+      .where(eq(recordings.id, rec.id));
+    return false;
+  }
+  deleteRecordingFile(found ? found.path : rec.filePath);
+  await db.delete(recordings).where(eq(recordings.id, rec.id));
+  return true;
+}
+
 /** Remove DB row + file for a call when recording is empty / too short. */
 export async function discardEmptyRecordingsForCall(callId: string): Promise<number> {
   const rows = await db.select().from(recordings).where(eq(recordings.callId, callId));
   let n = 0;
   for (const rec of rows) {
-    const found = locatedRecording(rec.filePath);
-    const dur = Math.max(rec.duration ?? 0, found ? wavDurationSeconds(found.path) : 0);
-    const size = Math.max(rec.sizeBytes ?? 0, found?.size ?? 0);
-    // IVR rows are inserted with duration 0 and size 0 before the wav is measured.
-    // Keep them only when the file itself has enough audio.
-    if (isKeepableRecording({ durationSec: dur, sizeBytes: size })) {
-      const stored = found?.path.includes("/var/spool/asterisk/recording/")
-        ? found.path.replace("/var/spool/asterisk/recording/", "/data/recordings/")
-        : (found?.path ?? rec.filePath);
-      await db
-        .update(recordings)
-        .set({ duration: dur, sizeBytes: size, filePath: stored })
-        .where(eq(recordings.id, rec.id));
-      continue;
-    }
-    if (found) deleteRecordingFile(found.path);
-    else deleteRecordingFile(rec.filePath);
-    await db.delete(recordings).where(eq(recordings.id, rec.id));
-    n++;
+    if (await keepOrDiscardRecording(rec)) n++;
   }
   if (n) {
     await db.update(cdr).set({ recordingId: null }).where(eq(cdr.callId, callId));
@@ -153,22 +162,7 @@ export async function purgeZeroSecondRecordings(): Promise<number> {
     .where(or(lt(recordings.duration, MIN_KEEP_RECORDING_SECONDS), isNull(recordings.duration)));
   let n = 0;
   for (const rec of rows) {
-    const found = locatedRecording(rec.filePath);
-    const dur = Math.max(rec.duration ?? 0, found ? wavDurationSeconds(found.path) : 0);
-    const size = Math.max(rec.sizeBytes ?? 0, found?.size ?? 0);
-    if (isKeepableRecording({ durationSec: dur, sizeBytes: size })) {
-      const stored = found?.path.includes("/var/spool/asterisk/recording/")
-        ? found.path.replace("/var/spool/asterisk/recording/", "/data/recordings/")
-        : (found?.path ?? rec.filePath);
-      await db
-        .update(recordings)
-        .set({ duration: dur, sizeBytes: size, filePath: stored })
-        .where(eq(recordings.id, rec.id));
-      continue;
-    }
-    if (found) deleteRecordingFile(found.path);
-    else deleteRecordingFile(rec.filePath);
-    await db.delete(recordings).where(eq(recordings.id, rec.id));
+    if (!(await keepOrDiscardRecording(rec))) continue;
     await db.update(cdr).set({ recordingId: null }).where(eq(cdr.callId, rec.callId));
     n++;
   }
@@ -196,7 +190,6 @@ export function repairWavHeader(buf: Buffer): void {
 }
 
 function wavFormatTag(buf: Buffer): number | null {
-  if (buf.length < 44) return null;
   if (buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE") return null;
   let offset = 12;
   while (offset + 8 <= buf.length) {
@@ -236,6 +229,12 @@ function transcodeToPcmWav(source: string | Buffer): Promise<Buffer> {
     const child = fromBuffer
       ? spawn("ffmpeg", args, { stdio: ["pipe", "pipe", "pipe"] })
       : spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"] });
+    if (fromBuffer) {
+      // Piped stdin exists exactly when stdio[0] is "pipe" (the buffer branch).
+      const stdin = child.stdin as NonNullable<typeof child.stdin>;
+      stdin.on("error", () => undefined);
+      stdin.end(source);
+    }
     const chunks: Buffer[] = [];
     const err: Buffer[] = [];
     child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -245,17 +244,6 @@ function transcodeToPcmWav(source: string | Buffer): Promise<Buffer> {
       if (code === 0 && chunks.length) resolve(Buffer.concat(chunks));
       else reject(new Error(Buffer.concat(err).toString("utf8") || `ffmpeg exit ${code}`));
     });
-    if (fromBuffer) {
-      const stdin = child.stdin;
-      // The tuple overload guarantees a stdin pipe in the buffer branch; fail
-      // loudly instead of hanging on an unwritten pipe if that ever changes.
-      if (!stdin) {
-        reject(new Error("ffmpeg did not provide a stdin pipe"));
-        return;
-      }
-      stdin.on("error", () => undefined);
-      stdin.end(source);
-    }
   });
 }
 

@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { and, desc, eq, or } from "drizzle-orm";
+import { and, desc, eq, inArray, or } from "drizzle-orm";
 import { z } from "zod";
 import { ExtensionPasswordSchema, ForwardingRuleSchema } from "@monosip/shared";
 import { db } from "../db/client.js";
@@ -24,10 +24,13 @@ import { Readable } from "node:stream";
 import { importMailboxFiles, voicemailGreetingMediaId } from "../lib/voicemail-inbox.js";
 import { audioContentType } from "../lib/audio-mime.js";
 
+/** Ids are uuid columns: a malformed one must be a 404, not a Postgres cast error (500). */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export async function portalRoutes(app: FastifyInstance) {
   app.get("/api/v1/me", async (req, reply) => {
     const actor = await requireExtension(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const a = actor as { id: string; number: string };
     const [ext] = await db.select().from(extensions).where(eq(extensions.id, a.id));
     if (!ext) return reply.code(404).send({ error: "Not found" });
@@ -48,7 +51,7 @@ export async function portalRoutes(app: FastifyInstance) {
 
   app.get("/api/v1/me/sip-credentials", async (req, reply) => {
     const actor = await requireExtension(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const a = actor as { id: string; number: string };
     const [ext] = await db.select().from(extensions).where(eq(extensions.id, a.id));
     if (!ext) return reply.code(404).send({ error: "Not found" });
@@ -59,8 +62,9 @@ export async function portalRoutes(app: FastifyInstance) {
       return reply.code(500).send({ error: "SIP secret unavailable" });
     }
     // Prefer live public identity (adopted from Host when vault left localhost).
-    const hostHdr = req.headers["x-forwarded-host"];
-    const hostRaw = (Array.isArray(hostHdr) ? hostHdr[0] : hostHdr) || req.hostname;
+    // Node's HTTP parser joins a repeated X-* header into one comma-separated string.
+    const hostHdr = req.headers["x-forwarded-host"] as string | undefined;
+    const hostRaw = hostHdr || req.hostname;
     const host = String(hostRaw)
       .split(",")[0]
       ?.trim()
@@ -87,7 +91,7 @@ export async function portalRoutes(app: FastifyInstance) {
 
   app.get("/api/v1/me/calls", async (req, reply) => {
     const actor = await requireExtension(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const a = actor as { number: string };
     return db
       .select()
@@ -101,7 +105,7 @@ export async function portalRoutes(app: FastifyInstance) {
 
   app.get("/api/v1/me/missed-calls", async (req, reply) => {
     const actor = await requireExtension(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const a = actor as { number: string };
     return db
       .select()
@@ -114,7 +118,7 @@ export async function portalRoutes(app: FastifyInstance) {
   // Opening the Missed list acknowledges pending rows so the phone badge clears.
   app.post("/api/v1/me/missed-calls/seen", async (req, reply) => {
     const actor = await requireExtension(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const a = actor as { number: string };
     await db
       .update(missedCalls)
@@ -131,7 +135,7 @@ export async function portalRoutes(app: FastifyInstance) {
 
   app.get("/api/v1/me/recordings", async (req, reply) => {
     const actor = await requireExtension(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const a = actor as { id: string; number: string };
     const [ext] = await db.select().from(extensions).where(eq(extensions.id, a.id));
     if (!ext?.recordingListenAllowed) return [];
@@ -149,9 +153,18 @@ export async function portalRoutes(app: FastifyInstance) {
         parties.set(call.callId, { caller: call.caller, callee: call.callee });
       }
     }
-    const all = await db.select().from(recordings).orderBy(desc(recordings.createdAt)).limit(200);
+    if (!parties.size) return [];
+    // Look up this extension's calls directly: taking the newest 200 rows
+    // PBX-wide and filtering afterwards hid every recording of a quieter
+    // extension once other extensions had recorded 200 newer calls.
+    const all = await db
+      .select()
+      .from(recordings)
+      .where(inArray(recordings.callId, [...parties.keys()]))
+      .orderBy(desc(recordings.createdAt))
+      .limit(200);
     return all
-      .filter((r) => parties.has(r.callId) && (r.duration ?? 0) > 0)
+      .filter((r) => (r.duration ?? 0) > 0)
       .map((r) => {
         const party = parties.get(r.callId);
         return { ...r, caller: party?.caller ?? null, callee: party?.callee ?? null };
@@ -160,9 +173,10 @@ export async function portalRoutes(app: FastifyInstance) {
 
   app.get("/api/v1/me/recordings/:id/stream", async (req, reply) => {
     const actor = await requireExtension(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const a = actor as { id: string; number: string };
     const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: "Not found" });
     const [extRow] = await db.select().from(extensions).where(eq(extensions.id, a.id));
     if (!extRow?.recordingListenAllowed) {
       return reply.code(403).send({ error: "Recording listen not allowed" });
@@ -203,7 +217,7 @@ export async function portalRoutes(app: FastifyInstance) {
 
   app.get("/api/v1/me/voicemails", async (req, reply) => {
     const actor = await requireExtension(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const a = actor as { id: string; number: string };
     try {
       await importMailboxFiles(a.id, a.number);
@@ -219,9 +233,10 @@ export async function portalRoutes(app: FastifyInstance) {
 
   app.patch("/api/v1/me/voicemails/:id", async (req, reply) => {
     const actor = await requireExtension(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const a = actor as { id: string };
     const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: "Not found" });
     const body = z.object({ read: z.boolean() }).parse(req.body);
     await db
       .update(voicemails)
@@ -232,9 +247,10 @@ export async function portalRoutes(app: FastifyInstance) {
 
   app.get("/api/v1/me/voicemails/:id/stream", async (req, reply) => {
     const actor = await requireExtension(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const a = actor as { id: string };
     const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: "Not found" });
     const [vm] = await db
       .select()
       .from(voicemails)
@@ -253,9 +269,10 @@ export async function portalRoutes(app: FastifyInstance) {
 
   app.delete("/api/v1/me/voicemails/:id", async (req, reply) => {
     const actor = await requireExtension(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const a = actor as { id: string };
     const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: "Not found" });
     const [vm] = await db
       .select()
       .from(voicemails)
@@ -269,7 +286,7 @@ export async function portalRoutes(app: FastifyInstance) {
 
   app.get("/api/v1/me/forwarding", async (req, reply) => {
     const actor = await requireExtension(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const a = actor as { id: string };
     return db
       .select()
@@ -279,7 +296,7 @@ export async function portalRoutes(app: FastifyInstance) {
 
   app.put("/api/v1/me/forwarding", async (req, reply) => {
     const actor = await requireExtension(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const a = actor as { id: string };
     const rules = z.array(ForwardingRuleSchema).parse(req.body);
     const [extRow] = await db.select().from(extensions).where(eq(extensions.id, a.id)).limit(1);
@@ -305,7 +322,7 @@ export async function portalRoutes(app: FastifyInstance) {
 
   app.put("/api/v1/me/voicemail-greeting", async (req, reply) => {
     const actor = await requireExtension(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const a = actor as { id: string; number: string };
     const body = z
       .object({
@@ -346,7 +363,7 @@ export async function portalRoutes(app: FastifyInstance) {
 
   app.put("/api/v1/me/dnd", async (req, reply) => {
     const actor = await requireExtension(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const a = actor as { id: string; number: string };
     const body = z.object({ dnd: z.boolean() }).parse(req.body);
     await db.update(extensions).set({ dnd: body.dnd }).where(eq(extensions.id, a.id));
@@ -361,7 +378,7 @@ export async function portalRoutes(app: FastifyInstance) {
 
   app.get("/api/v1/me/directory", async (req, reply) => {
     const actor = await requireExtension(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const rows = await db.select().from(extensions).orderBy(extensions.number);
     const { extensionPresence } = await import("../lib/presence.js");
     const presence = await extensionPresence(rows);
@@ -370,13 +387,14 @@ export async function portalRoutes(app: FastifyInstance) {
       number: r.number,
       name: r.name,
       dnd: r.dnd,
-      state: presence.get(r.number) ?? "offline",
+      // extensionPresence returns a state for every row it is given.
+      state: presence.get(r.number)!,
     }));
   });
 
   app.patch("/api/v1/me/password", async (req, reply) => {
     const actor = await requireExtension(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const a = actor as { id: string };
     const body = z.object({ password: ExtensionPasswordSchema }).parse(req.body);
     // Same password for the portal and SIP (see admin-extensions.ts)

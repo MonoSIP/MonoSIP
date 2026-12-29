@@ -18,6 +18,7 @@ import {
 } from "./schema.js";
 import { deriveSipPassword, encrypt, scryptHash } from "../lib/crypto.js";
 import { writeAsteriskConfig } from "../asterisk/config-writer.js";
+import { isDirectRun, runCli } from "./cli-entry.js";
 
 type SettingsData = Record<string, unknown>;
 
@@ -44,17 +45,9 @@ async function seedLabDemo() {
     { number: "103", name: "Carol", password: "portal103" },
   ];
 
+  // Only called on an empty extensions table (see seed()), so every sample is new.
   const extIds: Record<string, string> = {};
   for (const e of sampleExts) {
-    const [found] = await db
-      .select()
-      .from(extensions)
-      .where(eq(extensions.number, e.number))
-      .limit(1);
-    if (found) {
-      extIds[e.number] = found.id;
-      continue;
-    }
     const [row] = await db
       .insert(extensions)
       .values({
@@ -95,9 +88,12 @@ async function seedLabDemo() {
     ]);
   }
 
-  const existingSched = await db.select().from(schedules).limit(1);
-  let scheduleId: string | undefined = existingSched[0]?.id;
-  if (!existingSched.length) {
+  const [existingSched] = await db.select().from(schedules).limit(1);
+  // Always set below: the existing schedule or the one created here
+  let scheduleId: string;
+  if (existingSched) {
+    scheduleId = existingSched.id;
+  } else {
     const [s] = await db
       .insert(schedules)
       .values({
@@ -243,13 +239,13 @@ async function seedLabDemo() {
     await db.insert(inboundRoutes).values({
       did: "default",
       priority: 100,
-      destType: scheduleId ? "schedule" : "flow",
-      destId: scheduleId ?? flowId,
+      destType: "schedule",
+      destId: scheduleId,
     });
   }
 }
 
-async function seed() {
+export async function seed(): Promise<void> {
   console.log("Seeding database...");
 
   const [existingAdmin] = await db
@@ -349,12 +345,14 @@ async function seed() {
   }
 
   console.log("Seed complete");
-  await pool.end();
-  // writeAsteriskConfig may kick off background TTS — exit so entrypoint can start the API
-  process.exit(0);
 }
 
-seed().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+export async function main(): Promise<number> {
+  await seed();
+  await pool.end();
+  // writeAsteriskConfig may kick off background TTS — exit so entrypoint can start the API
+  return 0;
+}
+
+/* v8 ignore next -- CLI entry: only runs when executed directly */
+if (isDirectRun(import.meta.url)) void runCli(main);

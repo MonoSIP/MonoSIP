@@ -21,8 +21,10 @@ import { portalRoutes } from "./routes/portal.js";
 import { integrationRoutes } from "./routes/integration.js";
 import { wsRoutes } from "./routes/ws.js";
 import { asteriskWsProxyRoutes } from "./routes/asterisk-ws-proxy.js";
+import { isDirectRun, runCli } from "./db/cli-entry.js";
 
-async function main() {
+/** Boot the API: routes, Asterisk runtime, background jobs, then listen. */
+export async function main() {
   const { assertSecretsConfigured } = await import("./lib/secret-check.js");
   assertSecretsConfigured();
   await mkdir(config.recordingsDir, { recursive: true });
@@ -68,8 +70,9 @@ async function main() {
 
   app.addHook("onRequest", async (req, reply) => {
     const { adoptPublicIdentityFromHost } = await import("./lib/public-identity.js");
-    const xfHost = req.headers["x-forwarded-host"];
-    const forwarded = Array.isArray(xfHost) ? xfHost[0] : xfHost;
+    // First value when the header arrives as an array (Node joins repeats with ", ",
+    // which adoptPublicIdentityFromHost splits itself).
+    const forwarded = [req.headers["x-forwarded-host"]].flat()[0];
     adoptPublicIdentityFromHost(forwarded || req.hostname);
 
     const { enforceAdminIpAccess } = await import("./lib/admin-ip-guard.js");
@@ -150,24 +153,22 @@ async function main() {
   // Queue announce TTS packs are built from writeAsteriskConfig when a queue
   // needs position/holdtime/callback prompts (avoids a second boot-time scan).
 
-  // Drop expired live IVR TTS cache rows (+ WAV files)
+  // One tts import for both boot tasks (vitest mocks hand a second concurrent
+  // import of a mocked module the real one; a single import is simpler anyway).
   void import("./lib/tts.js")
-    .then(({ purgeExpiredTtsCache }) => purgeExpiredTtsCache(true))
-    .catch((e) => console.warn("[tts-cache]", (e as Error).message));
-
-  // Warm the neural TTS models: the first synth after boot loads them (~25 s),
-  // which the first caller after a deploy would otherwise hear as silence.
-  void (async () => {
-    const { synthesizeSpeech } = await import("./lib/tts.js");
-    for (const [text, lang, voice] of [
-      ["Merhaba.", "tr", "ema-lightning"],
-    ] as const) {
-      const t0 = Date.now();
-      await synthesizeSpeech(text, lang, 1.05, voice)
-        .then(() => console.log(`[tts] warm ${voice} ${Date.now() - t0}ms`))
-        .catch((e) => console.warn(`[tts] warm ${voice} skipped:`, (e as Error).message));
-    }
-  })();
+    .then(async ({ purgeExpiredTtsCache, synthesizeSpeech }) => {
+      // Drop expired live IVR TTS cache rows (+ WAV files)
+      void purgeExpiredTtsCache(true).catch((e) => console.warn("[tts-cache]", (e as Error).message));
+      // Warm the neural TTS models: the first synth after boot loads them (~25 s),
+      // which the first caller after a deploy would otherwise hear as silence.
+      for (const [text, lang, voice] of [["Merhaba.", "tr", "ema-lightning"]] as const) {
+        const t0 = Date.now();
+        await synthesizeSpeech(text, lang, 1.05, voice)
+          .then(() => console.log(`[tts] warm ${voice} ${Date.now() - t0}ms`))
+          .catch((e) => console.warn(`[tts] warm ${voice} skipped:`, (e as Error).message));
+      }
+    })
+    .catch((e) => console.warn("[tts]", (e as Error).message));
 
   // NineDeploy / single-container: serve the Vite SPA next to the API.
   const webDist =
@@ -194,7 +195,7 @@ async function main() {
       },
     });
     app.setNotFoundHandler((req, reply) => {
-      const u = (req.url.split("?")[0] ?? "").replace(/\/+$/, "") || "/";
+      const u = req.url.replace(/\?.*$/s, "").replace(/\/+$/, "") || "/";
       if (
         req.method === "GET" &&
         // Missing files (e.g. stale chunk hashes after a deploy) must 404, not get index.html.
@@ -231,9 +232,8 @@ async function main() {
       }
     })
     .catch((e) => console.warn("[media]", (e as Error).message));
+  return app;
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+// `tsx src/index.ts` (container entrypoint) / `node dist/index.js`; not on import.
+if (isDirectRun(import.meta.url)) void runCli(main);

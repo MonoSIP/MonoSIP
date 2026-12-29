@@ -38,6 +38,9 @@ class AriClient extends EventEmitter {
   /** Digits pressed while no waiter (e.g. during menu prompt playback). */
   private dtmfBuffers = new Map<string, string[]>();
   private activePlaybackByChannel = new Map<string, string>();
+  /** Set by stop(): a socket closing afterwards must not reconnect. */
+  private stopped = false;
+  private reconnectTimers = new Set<NodeJS.Timeout>();
 
   private authHeader() {
     return (
@@ -71,6 +74,7 @@ class AriClient extends EventEmitter {
   }
 
   async start() {
+    this.stopped = false;
     await this.health();
     // poll() hits the ARI REST API and rejects when Asterisk is unreachable;
     // without a handler that is an unhandled rejection, which is fatal.
@@ -82,7 +86,10 @@ class AriClient extends EventEmitter {
   }
 
   stop() {
+    this.stopped = true;
     if (this.pollTimer) clearInterval(this.pollTimer);
+    for (const t of this.reconnectTimers) clearTimeout(t);
+    this.reconnectTimers.clear();
     for (const s of this.sockets) {
       try {
         s.close();
@@ -121,15 +128,24 @@ class AriClient extends EventEmitter {
       ws.on("close", () => {
         this.sockets = this.sockets.filter((s) => s !== ws);
         console.warn(`[ari] WS closed app=${app}, reconnecting…`);
-        setTimeout(() => this.openSocket(app, url), 3000);
+        this.reopenLater(app, url, 3000);
       });
       ws.on("error", (err) => {
         console.warn(`[ari] WS error app=${app}`, err.message);
       });
     } catch (e) {
       console.warn(`[ari] WS connect failed app=${app}`, e);
-      setTimeout(() => this.openSocket(app, url), 5000);
+      this.reopenLater(app, url, 5000);
     }
+  }
+
+  private reopenLater(app: string, url: string, ms: number) {
+    if (this.stopped) return;
+    const t = setTimeout(() => {
+      this.reconnectTimers.delete(t);
+      this.openSocket(app, url);
+    }, ms);
+    this.reconnectTimers.add(t);
   }
 
   private handleEvent(ev: AriEvent) {
@@ -179,6 +195,13 @@ class AriClient extends EventEmitter {
         clearTimeout(w.timer);
         this.dtmfWaiters.delete(ev.channel.id);
         w.resolve(null);
+      }
+      // The caller left: a prompt still "playing" on it will never be heard
+      for (const [pbId, pw] of this.playbackWaiters) {
+        if (pw.channelId === ev.channel.id) {
+          this.playbackWaiters.delete(pbId);
+          pw.resolve(false);
+        }
       }
       this.dtmfBuffers.delete(ev.channel.id);
       this.activePlaybackByChannel.delete(ev.channel.id);
@@ -239,7 +262,7 @@ class AriClient extends EventEmitter {
         const name = ch.name ?? ch.id;
         // Hide snoop helper channels from the admin "active calls" list
         if (name.startsWith("Snoop/")) continue;
-        const tech = name.split("/")[0] ?? "";
+        const tech = name.split("/")[0]; // split always yields at least one element
         this.calls.set(ch.id, {
           id: ch.id,
           name,

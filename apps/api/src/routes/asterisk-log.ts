@@ -65,30 +65,37 @@ export function asteriskLogRoutes(app: FastifyInstance) {
       if (!closed && !raw.writableEnded) raw.write(": ping\n\n");
     }, 15_000);
 
-    const follow = async (file: string) => {
+    const follow = async (file: string): Promise<void> => {
       const tail = await readTail(file, TAIL_LINES, TAIL_BYTES);
-      if (closed || tail == null) return;
+      if (closed) return;
+      // Rotated away between the pick and the read: wait for a log again
+      // instead of leaving the stream open with nothing but pings.
+      if (tail == null) return waitForLog();
       send("meta", JSON.stringify({ state: "open" }));
       for (const line of tail.lines) send("line", line);
-      if (closed) return;
       stop = followAppends(file, tail.size, push);
+    };
+
+    const waitForLog = () => {
+      send("meta", JSON.stringify({ state: "missing" }));
+      const timer = setInterval(() => {
+        void resolveLog().then((found) => {
+          // `look !== timer`: an earlier tick already started following; a
+          // second follower would leak its file watcher and double every line.
+          if (!found || closed || look !== timer) return;
+          clearInterval(timer);
+          look = undefined;
+          // An unreadable log must not become an unhandled rejection (fatal).
+          void follow(found).catch(fail);
+        });
+      }, 1000);
+      look = timer;
     };
 
     const arm = async () => {
       const file = await resolveLog();
       if (closed) return;
-      if (!file) {
-        send("meta", JSON.stringify({ state: "missing" }));
-        look = setInterval(() => {
-          void resolveLog().then((found) => {
-            if (!found || closed) return;
-            clearInterval(look);
-            look = undefined;
-            void follow(found);
-          });
-        }, 1000);
-        return;
-      }
+      if (!file) return waitForLog();
       await follow(file);
     };
 
@@ -99,9 +106,10 @@ export function asteriskLogRoutes(app: FastifyInstance) {
       stop();
       if (!raw.writableEnded) raw.end();
     };
-    req.raw.on("close", done);
-    void arm().catch(() => {
+    const fail = () => {
       if (!closed) send("meta", JSON.stringify({ state: "missing" }));
-    });
+    };
+    req.raw.on("close", done);
+    void arm().catch(fail);
   });
 }

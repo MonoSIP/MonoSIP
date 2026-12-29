@@ -1,11 +1,19 @@
 import { eq } from "drizzle-orm";
 import { copyFile, mkdir, writeFile, unlink } from "node:fs/promises";
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import path from "node:path";
 import os from "node:os";
 import { SettingsSchema } from "@monosip/shared";
 import { db } from "../db/client.js";
 import { recordings, settings } from "../db/schema.js";
+
+const UNSAFE_BATCH_CHARS = /["\r\n\0]/;
+
+/** Unique temp name: two uploads in the same millisecond must not share a batch file. */
+function tmpName(prefix: string): string {
+  return path.join(os.tmpdir(), `${prefix}-${Date.now()}-${randomBytes(4).toString("hex")}.txt`);
+}
 
 function parseSftpUri(uri: string): {
   user: string;
@@ -17,12 +25,17 @@ function parseSftpUri(uri: string): {
   try {
     const u = new URL(uri);
     if (u.protocol !== "sftp:") return null;
+    // The URL keeps the path percent-encoded ("/My%20Backups"); sftp needs the
+    // real directory name. Quotes / line breaks could escape the quoted batch
+    // command (a batch line starting with "!" runs a local shell), so refuse them.
+    const remotePath = decodeURIComponent(u.pathname) || "/";
+    if (UNSAFE_BATCH_CHARS.test(remotePath)) return null;
     return {
       user: decodeURIComponent(u.username || "root"),
       password: u.password ? decodeURIComponent(u.password) : undefined,
       host: u.hostname,
       port: u.port ? Number(u.port) : 22,
-      remotePath: u.pathname || "/",
+      remotePath,
     };
   } catch {
     return null;
@@ -32,9 +45,11 @@ function parseSftpUri(uri: string): {
 export async function sftpPut(localFile: string, uri: string): Promise<void> {
   const parsed = parseSftpUri(uri);
   if (!parsed) throw new Error("Invalid SFTP URI");
+  if (UNSAFE_BATCH_CHARS.test(localFile)) throw new Error("Unsupported characters in file path");
   const remote = path.posix.join(parsed.remotePath.replace(/\/$/, "") || "/", path.basename(localFile));
-  const batch = path.join(os.tmpdir(), `monosip-sftp-${Date.now()}.txt`);
-  await writeFile(batch, `put ${localFile} ${remote}\nbye\n`);
+  const batch = tmpName("monosip-sftp");
+  // Quoted so a path with spaces stays one argument.
+  await writeFile(batch, `put "${localFile}" "${remote}"\nbye\n`);
   await new Promise<void>((resolve, reject) => {
     const args = ["-P", String(parsed.port), "-oBatchMode=no", "-b", batch, `${parsed.user}@${parsed.host}`];
     const env = { ...process.env };
@@ -69,16 +84,17 @@ export async function sftpPut(localFile: string, uri: string): Promise<void> {
 export async function testSftpUri(uri: string): Promise<{ ok: true } | { ok: false; error: string }> {
   const parsed = parseSftpUri(uri);
   if (!parsed) return { ok: false, error: "Invalid SFTP URI" };
-  const tmp = path.join(os.tmpdir(), `monosip-sftp-probe-${Date.now()}.txt`);
+  const tmp = tmpName("monosip-sftp-probe");
+  let result: { ok: true } | { ok: false; error: string };
   try {
     await writeFile(tmp, `monosip probe ${new Date().toISOString()}\n`);
     await sftpPut(tmp, uri);
-    return { ok: true };
+    result = { ok: true };
   } catch (e) {
-    return { ok: false, error: (e as Error).message };
-  } finally {
-    await unlink(tmp).catch(() => undefined);
+    result = { ok: false, error: (e as Error).message };
   }
+  await unlink(tmp).catch(() => undefined);
+  return result;
 }
 
 /** Local/NAS path copy and optional SFTP push for recording archive. */

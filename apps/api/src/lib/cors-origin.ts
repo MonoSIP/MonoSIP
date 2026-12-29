@@ -14,7 +14,8 @@ import { config } from "../config.js";
  * rely on this.
  */
 function allowedHosts(): Set<string> {
-  const hosts = new Set<string>(["localhost", "127.0.0.1", "::1"]);
+  // URL keeps IPv6 hosts bracketed: new URL("http://[::1]:5173").hostname is "[::1]".
+  const hosts = new Set<string>(["localhost", "127.0.0.1", "[::1]"]);
   const add = (h?: string) => {
     const v = (h ?? "").trim().toLowerCase();
     if (v) hosts.add(v);

@@ -146,21 +146,24 @@ export async function speakThenCollectDigit(
   const chunks = splitSpeech(text);
   if (!chunks.length) return ari.waitDtmf(channelId, timeoutMs);
 
-  let pending = synthChunk(chunks[0]!, lang, voice);
-  for (let i = 0; i < chunks.length; i++) {
-    const s = await pending;
-    const last = i === chunks.length - 1;
-    if (!last) pending = synthChunk(chunks[i + 1]!, lang, voice);
+  const logChunk = (i: number, s: Synth | null) => {
     if (s) console.log(`[flow] ${channelId} menu-tts ${i + 1}/${chunks.length} ${s.cached ? "cache" : "synth"} ${s.ms}ms`);
+  };
+  let pending = synthChunk(chunks[0]!, lang, voice);
+  for (let i = 0; i < chunks.length - 1; i++) {
+    const s = await pending;
+    pending = synthChunk(chunks[i + 1]!, lang, voice);
+    logChunk(i, s);
     if (ari.hasBufferedDtmf(channelId)) return ari.waitDtmf(channelId, timeoutMs);
-    if (last) {
-      if (s) return ari.playCollectDtmf(channelId, s.media, timeoutMs, { clear: false });
-      return ari.waitDtmf(channelId, timeoutMs);
-    }
     if (s) {
       const ok = await ari.playAndWait(channelId, s.media, 60_000, { interruptible: true });
       if (!ok) return ari.waitDtmf(channelId, timeoutMs);
     }
   }
+  // Last chunk: a key pressed while it plays is the choice
+  const s = await pending;
+  logChunk(chunks.length - 1, s);
+  if (ari.hasBufferedDtmf(channelId)) return ari.waitDtmf(channelId, timeoutMs);
+  if (s) return ari.playCollectDtmf(channelId, s.media, timeoutMs, { clear: false });
   return ari.waitDtmf(channelId, timeoutMs);
 }

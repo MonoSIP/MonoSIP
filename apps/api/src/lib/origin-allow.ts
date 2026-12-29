@@ -29,9 +29,8 @@ function parseOrigin(origin: string): OriginParts | null {
   }
 }
 
-function parseRule(rule: string): OriginParts | null {
-  const r = rule.trim().toLowerCase();
-  if (!r) return null;
+/** `r` is an already trimmed, lower-cased, non-empty rule (see originAllowed). */
+function parseRule(r: string): OriginParts | null {
   try {
     // A bare host carries no scheme, and URL() needs one to parse it.
     const u = new URL(r.includes("://") ? r : `https://${r}`);
@@ -48,9 +47,10 @@ function parseRule(rule: string): OriginParts | null {
 
 /**
  * Is `origin` allowed by the `allowed` rules? An empty list allows any origin
- * (lab default); production should list explicit hosts.
+ * (lab default); production should list explicit hosts. A missing Origin is
+ * never allowed, so a true result also narrows `origin` to a string.
  */
-export function originAllowed(allowed: unknown, origin: string | undefined): boolean {
+export function originAllowed(allowed: unknown, origin: string | undefined): origin is string {
   if (!origin) return false;
   const list = Array.isArray(allowed) ? (allowed as string[]) : [];
   if (!list.length) return true;
@@ -59,6 +59,8 @@ export function originAllowed(allowed: unknown, origin: string | undefined): boo
   if (!o) return false; // an unparseable Origin can never match a host rule
 
   return list.some((rule) => {
+    // Settings JSON is not typed at runtime; a non-string entry matches nothing.
+    if (typeof rule !== "string") return false;
     const r = rule.trim().toLowerCase();
     if (!r) return false;
 

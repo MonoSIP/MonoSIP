@@ -33,9 +33,6 @@ export async function amiAction(
           const i = line.indexOf(":");
           if (i > 0) map[line.slice(0, i).trim()] = line.slice(i + 1).trim();
         }
-        if (map.Response === "Success" && Object.keys(action).every((k) => k === "Action" || map[k])) {
-          /* login ok */
-        }
         events.push(map);
         if (map.Response === "Error") {
           clearTimeout(timer);
@@ -50,9 +47,6 @@ export async function amiAction(
             resolve(events);
             return;
           }
-        }
-        if (map.Event === "EndpointListComplete" || map.Event === "ContactStatusDetail") {
-          /* keep reading */
         }
         if (map.EventList === "Complete") {
           clearTimeout(timer);
@@ -73,7 +67,10 @@ export async function amiAction(
       ].join("\r\n");
       sock.write(login);
       setTimeout(() => {
-        const lines = Object.entries(action).map(([k, v]) => `${k}: ${v}`);
+        // A CR/LF inside a value (an extension number, a queue name) would end
+        // this header and smuggle a second AMI action into the same session.
+        const clean = (x: string) => String(x).replace(/[\r\n]+/g, " ");
+        const lines = Object.entries(action).map(([k, v]) => `${clean(k)}: ${clean(v)}`);
         sock.write(lines.join("\r\n") + "\r\n\r\n");
         if (action.Action === "PJSIPShowEndpoints") {
           // wait for EventList Complete via data handler
@@ -121,7 +118,7 @@ export function normalizeTrunkStatus(raw: string): string {
   ) {
     return "registered";
   }
-  return s.slice(0, 32) || "unknown";
+  return s.slice(0, 32);
 }
 
 /** Collapse a normalized AMI status into the panel monitor values up/down/unknown. */

@@ -20,9 +20,13 @@ function normalizeIp(ip: string): string {
 }
 
 function matchCidr(ip: string, cidr: string): boolean {
-  const [base, bitsStr] = cidr.split("/");
+  const slash = cidr.indexOf("/");
+  const base = cidr.slice(0, slash);
+  const bitsStr = cidr.slice(slash + 1);
+  // "10.0.0.1/" or "10.0.0.0/8.5" must not parse (Number("") is 0 → allow-all).
+  if (!base || !/^\d{1,2}$/.test(bitsStr)) return false;
   const bits = Number(bitsStr);
-  if (!base || Number.isNaN(bits) || bits < 0 || bits > 32) return false;
+  if (bits > 32) return false;
   const ipN = ipv4ToInt(normalizeIp(ip));
   const baseN = ipv4ToInt(normalizeIp(base));
   if (ipN === null || baseN === null) return false;
@@ -36,8 +40,10 @@ function ipv4ToInt(ip: string): number | null {
   if (parts.length !== 4) return null;
   let n = 0;
   for (const p of parts) {
+    // Digits only: Number("") is 0, so "10..0.1" would otherwise read as 10.0.0.1.
+    if (!/^\d{1,3}$/.test(p)) return null;
     const v = Number(p);
-    if (!Number.isInteger(v) || v < 0 || v > 255) return null;
+    if (v > 255) return null;
     n = (n << 8) + v;
   }
   return n >>> 0;

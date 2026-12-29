@@ -10,7 +10,7 @@ import { config } from "../config.js";
 import { db } from "../db/client.js";
 import { queues } from "../db/schema.js";
 import { QUEUE_POSITION_SAY_LIMIT, queueSoundLanguage, queueVoiceLanguages } from "../asterisk/queue-lang.js";
-import { synthesizeSpeech, type TtsLanguage } from "./tts.js";
+import { synthesizeSpeechDetailed, type TtsLanguage } from "./tts.js";
 
 type Pack = {
   lang: TtsLanguage;
@@ -161,7 +161,10 @@ async function writeClip(
     return false;
   }
   await mkdir(path.dirname(filePath), { recursive: true });
-  const wav = await synthesizeSpeech(text, lang, lang === "tr" ? 0.98 : 1.0, voice);
+  const { wav, fallback } = await synthesizeSpeechDetailed(text, lang, lang === "tr" ? 0.98 : 1.0, voice);
+  // A robotic espeak clip (TTS still booting / down) would be reused forever by the
+  // cache check above; leave it unwritten so the next build asks the real voice again.
+  if (fallback) throw new Error("TTS unavailable (espeak fallback not cached)");
   await writeFile(filePath, wav);
   return true;
 }
@@ -259,10 +262,11 @@ async function linkPositionDigits(root: string, dirName: string): Promise<void> 
     const target = path.join("..", "..", dirName, "qpos", `${i}.wav`);
     try {
       if ((await readlink(link)) === target) continue;
-      await unlink(link);
     } catch {
       /* missing, or not a symlink */
     }
+    // A stale link or a plain file (e.g. a bare number word) must give way to the sentence.
+    await unlink(link).catch(() => undefined);
     try {
       await symlink(target, link);
     } catch (e) {

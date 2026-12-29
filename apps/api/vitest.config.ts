@@ -8,5 +8,7 @@ export default defineConfig({
     // run via vitest.integration.config.ts instead.
     exclude: ["src/**/*.int.test.ts", "node_modules/**"],
     globals: false,
+    // Test harness files (db-setup, reset-bans, jobs-harness) are not product code.
+    coverage: { exclude: ["src/test/**", "src/**/*.test.ts"] },
   },
 });

@@ -49,32 +49,25 @@ export async function runNightlyBackup(): Promise<void> {
   await writeFile(jsonPath, JSON.stringify(payload, null, 2), "utf8");
   console.log(`[backup] wrote ${jsonPath}`);
 
-  // Optional pg_dump when pg_dump binary + DATABASE_URL available
-  try {
-    const { spawn } = await import("node:child_process");
-    const dumpPath = path.join(archive, `monosip-db-${stamp}.sql`);
-    await new Promise<void>((resolve) => {
-      const p = spawn("pg_dump", [config.databaseUrl, "-f", dumpPath], {
-        stdio: ["ignore", "ignore", "pipe"],
-      });
-      let err = "";
-      p.stderr?.on("data", (c) => {
-        err += String(c);
-      });
-      p.on("error", () => resolve()); // binary missing — skip
-      p.on("close", (code) => {
-        if (code === 0) {
-          console.log(`[backup] wrote ${dumpPath}`);
-          resolve();
-        } else {
-          console.warn("[backup] pg_dump skipped/failed:", err.slice(0, 200));
-          resolve();
-        }
-      });
+  // Optional pg_dump when pg_dump binary + DATABASE_URL available. Every
+  // outcome resolves: a missing binary or a failed dump never fails the backup.
+  const { spawn } = await import("node:child_process");
+  const dumpPath = path.join(archive, `monosip-db-${stamp}.sql`);
+  await new Promise<void>((resolve) => {
+    const p = spawn("pg_dump", [config.databaseUrl, "-f", dumpPath], {
+      stdio: ["ignore", "ignore", "pipe"],
     });
-  } catch (e) {
-    console.warn("[backup] pg_dump unavailable:", (e as Error).message);
-  }
+    let err = "";
+    p.stderr?.on("data", (c) => {
+      err += String(c);
+    });
+    p.on("error", () => resolve()); // binary missing — skip
+    p.on("close", (code) => {
+      if (code === 0) console.log(`[backup] wrote ${dumpPath}`);
+      else console.warn("[backup] pg_dump skipped/failed:", err.slice(0, 200));
+      resolve();
+    });
+  });
 
   if (s.recordingArchiveSftp) {
     try {

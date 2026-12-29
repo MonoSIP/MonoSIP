@@ -62,18 +62,32 @@ export function getSessionToken(req: FastifyRequest): string | undefined {
   return undefined;
 }
 
-export async function requireAdmin(req: FastifyRequest, reply: FastifyReply) {
+/**
+ * Resolve the session to an admin, or send 401 and return null. Callers must
+ * stop on null. (It used to return the sent reply, which is truthy and only
+ * worked as a guard because Fastify's reply is thenable under `await`.)
+ */
+export async function requireAdmin(
+  req: FastifyRequest,
+  reply: FastifyReply,
+): Promise<Extract<Actor, { type: "admin" }> | null> {
   const actor = await resolveActor(getSessionToken(req));
   if (!actor || actor.type !== "admin") {
-    return reply.code(401).send({ error: "Unauthorized" });
+    reply.code(401).send({ error: "Unauthorized" });
+    return null;
   }
   return actor;
 }
 
-export async function requireExtension(req: FastifyRequest, reply: FastifyReply) {
+/** Same as requireAdmin, for a portal (extension) session. */
+export async function requireExtension(
+  req: FastifyRequest,
+  reply: FastifyReply,
+): Promise<Extract<Actor, { type: "extension" }> | null> {
   const actor = await resolveActor(getSessionToken(req));
   if (!actor || actor.type !== "extension") {
-    return reply.code(401).send({ error: "Unauthorized" });
+    reply.code(401).send({ error: "Unauthorized" });
+    return null;
   }
   return actor;
 }

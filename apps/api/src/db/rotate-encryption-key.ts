@@ -24,6 +24,7 @@ import {
   randomBytes,
 } from "node:crypto";
 import pg from "pg";
+import { isDirectRun, runCli } from "./cli-entry.js";
 
 const ALGO = "aes-256-gcm";
 
@@ -65,16 +66,26 @@ const TARGETS: Array<{ table: string; col: string }> = [
   { table: "widget_sessions", col: "sip_pass_enc" },
 ];
 
-async function main() {
-  const apply = process.argv.includes("--apply");
-  const databaseUrl = process.env.DATABASE_URL;
-  const oldHex = process.env.OLD_ENCRYPTION_KEY;
-  const newHex = process.env.NEW_ENCRYPTION_KEY;
+/**
+ * CLI entry. Returns the process exit code: 0 on success, 2 when some values
+ * decrypt with neither key. Throws on bad input.
+ */
+export async function main(
+  argv: string[] = process.argv,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<number> {
+  const apply = argv.includes("--apply");
+  const databaseUrl = env.DATABASE_URL;
+  const oldHex = env.OLD_ENCRYPTION_KEY;
+  const newHex = env.NEW_ENCRYPTION_KEY;
   if (!databaseUrl) throw new Error("DATABASE_URL is required");
   if (!oldHex || !newHex) throw new Error("OLD_ENCRYPTION_KEY and NEW_ENCRYPTION_KEY are required");
-  if (oldHex === newHex) throw new Error("OLD and NEW keys are identical — nothing to do");
   const oldKey = keyBytes(oldHex);
   const newKey = keyBytes(newHex);
+  // Compare the key bytes, not the strings: "AB…" and "ab…" (or a value with
+  // trailing characters past 64 hex) are the same key, and "rotating" to it
+  // would report every value as "already new" while changing nothing.
+  if (oldKey.equals(newKey)) throw new Error("OLD and NEW keys are identical — nothing to do");
 
   const pool = new pg.Pool({ connectionString: databaseUrl });
   console.log(apply ? "ROTATING (writing)…" : "DRY RUN (no writes) — pass --apply to write\n");
@@ -122,14 +133,13 @@ async function main() {
   );
   if (grandFailed > 0) {
     console.error("Some values decrypted with neither key — check OLD_ENCRYPTION_KEY before applying.");
-    process.exit(2);
+    return 2;
   }
   if (apply) {
     console.log("Now set ENCRYPTION_KEY to the new value in the environment and redeploy.");
   }
+  return 0;
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+/* v8 ignore next -- CLI entry: only runs when executed directly */
+if (isDirectRun(import.meta.url)) void runCli(() => main());

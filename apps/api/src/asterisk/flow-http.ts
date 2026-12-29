@@ -33,7 +33,10 @@ export async function buildFlowApiRequest(
 ): Promise<FlowApiRequest> {
   const url = expandTemplate(String(data.url ?? ""), vars);
   const method = String(data.method ?? "GET").toUpperCase();
-  const timeoutMs = Number(data.timeoutMs ?? 3000);
+  // AbortSignal.timeout throws on NaN/negative, and 0 aborts at once: a blank or
+  // bad field in the designer falls back to the default instead of failing every call.
+  const rawTimeout = Math.floor(Number(data.timeoutMs ?? 3000));
+  const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 3000;
   const retries = Math.min(1, Math.max(0, Number(data.retry ?? 0) || 0));
   let headers: Record<string, string> = {};
   for (const [k, v] of Object.entries((data.headers as Record<string, string>) ?? {})) {

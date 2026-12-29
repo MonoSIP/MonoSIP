@@ -18,7 +18,7 @@ export function startTrunkMonitorJob(intervalMs = 60_000) {
       for (const t of rows) {
         const endpoint = `trunk_${t.id.slice(0, 8)}`;
         const live = await fetchTrunkEndpointStatus(endpoint);
-        const status = mapTrunkMonitorStatus(live.status ?? "unknown");
+        const status = mapTrunkMonitorStatus(live.status);
 
         await db
           .update(trunks)
@@ -63,5 +63,5 @@ export function startTrunkMonitorJob(intervalMs = 60_000) {
   };
 
   void tick();
-  setInterval(() => void tick(), intervalMs);
+  return setInterval(() => void tick(), intervalMs);
 }

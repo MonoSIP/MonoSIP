@@ -10,7 +10,7 @@ export function shouldLogHttpAccess(url: string, statusCode: number): boolean {
 }
 
 function isQuietAccessPath(url: string): boolean {
-  const path = (url.split("?")[0] ?? "").replace(/\/+$/, "") || "/";
+  const path = url.split("?")[0].replace(/\/+$/, "") || "/";
   if (path === "/api/v1/health") return true;
   if (path.startsWith("/assets/")) return true;
   if (/\.(js|css|map|svg|png|ico|webp|woff2?|br|gz)$/i.test(path)) return true;

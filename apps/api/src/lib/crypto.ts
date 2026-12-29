@@ -35,9 +35,13 @@ export function encrypt(plain: string): string {
 }
 
 function decryptWith(payload: string, key: Buffer): string {
-  const [ivHex, tagHex, dataHex] = payload.split(":");
-  if (!ivHex || !tagHex || !dataHex) throw new Error("Invalid ciphertext");
-  const decipher = createDecipheriv(ALGO, key, Buffer.from(ivHex, "hex"));
+  const parts = payload.split(":");
+  const [ivHex, tagHex, dataHex] = parts;
+  // An empty plaintext seals to "iv:tag:" (no data hex); that is still valid.
+  if (parts.length !== 3 || !ivHex || !tagHex || dataHex === undefined) throw new Error("Invalid ciphertext");
+  // Pin the tag to the 16 bytes encrypt() writes. GCM otherwise accepts a tag
+  // cut down to 4 bytes, which makes a forged ciphertext a 2^32 guess.
+  const decipher = createDecipheriv(ALGO, key, Buffer.from(ivHex, "hex"), { authTagLength: 16 });
   decipher.setAuthTag(Buffer.from(tagHex, "hex"));
   return Buffer.concat([
     decipher.update(Buffer.from(dataHex, "hex")),

@@ -119,6 +119,8 @@ export async function evaluateScheduleStatus(
   scheduleId: string,
   at = new Date(),
 ): Promise<"open" | "lunch" | "closed" | "holiday"> {
+  // A flow node or route can carry a stale/non-uuid id: Postgres throws on the uuid column.
+  if (!isUuid(scheduleId)) return "closed";
   const [sched] = await db.select().from(schedules).where(eq(schedules.id, scheduleId));
   if (!sched) return "closed";
 
@@ -162,22 +164,26 @@ export async function evaluateScheduleStatus(
   const hol = hols.find(
     (h) => h.date === dateStr && (!h.scheduleId || h.scheduleId === scheduleId),
   );
-  if (hol) {
-    if (hol.halfDay && minutes < 12 * 60) return "open";
-    return "holiday";
-  }
+  // Half-day holiday: the morning keeps the normal hours (it used to be "open" for
+  // the whole morning, 03:00 included); from noon on it is a holiday.
+  if (hol && !(hol.halfDay && minutes < 12 * 60)) return "holiday";
 
   const ranges = await db
     .select()
     .from(scheduleRanges)
     .where(eq(scheduleRanges.scheduleId, scheduleId));
-  const today = ranges.filter((r) => r.dayOfWeek === dow);
-  for (const r of today) {
+  const yesterday = (dow + 6) % 7;
+  for (const r of ranges) {
     const start = timeToMinutes(r.startTime);
     const end = timeToMinutes(r.endTime);
-    if (minutes >= start && minutes < end) {
-      return r.status === "lunch" ? "lunch" : "open";
-    }
+    // An end at or before the start runs past midnight ("18:00–00:00",
+    // "22:00–06:00"); such a range never matched and the line stayed closed.
+    const overnight = end <= start;
+    const inRange =
+      r.dayOfWeek === dow
+        ? minutes >= start && (overnight || minutes < end)
+        : overnight && r.dayOfWeek === yesterday && minutes < end;
+    if (inRange) return r.status === "lunch" ? "lunch" : "open";
   }
   return "closed";
 }
@@ -189,16 +195,16 @@ export function destForScheduleStatus(
   switch (status) {
     case "open":
       return { destType: sched.openDestType ?? "flow", destId: sched.openDestId };
+    // Type and id travel together: a lunch "hangup"/"voicemail" with no id used to
+    // borrow closedDestId (e.g. a flow uuid) and mix two destinations.
     case "lunch":
-      return {
-        destType: sched.lunchDestType ?? sched.closedDestType ?? "flow",
-        destId: sched.lunchDestId ?? sched.closedDestId,
-      };
+      return sched.lunchDestType
+        ? { destType: sched.lunchDestType, destId: sched.lunchDestId }
+        : { destType: sched.closedDestType ?? "flow", destId: sched.closedDestId };
     case "holiday":
-      return {
-        destType: sched.holidayDestType ?? sched.closedDestType ?? "flow",
-        destId: sched.holidayDestId ?? sched.closedDestId,
-      };
+      return sched.holidayDestType
+        ? { destType: sched.holidayDestType, destId: sched.holidayDestId }
+        : { destType: sched.closedDestType ?? "flow", destId: sched.closedDestId };
     default:
       return { destType: sched.closedDestType ?? "flow", destId: sched.closedDestId };
   }
@@ -240,6 +246,16 @@ export type ResolvedInbound =
   | { kind: "hangup"; reason: string }
   | { kind: "voicemail"; extension: string };
 
+/** Extension number for a destId holding either the number or the extension uuid. */
+async function extensionNumberFor(id: string): Promise<string | null> {
+  const [ext] = await db.select().from(extensions).where(eq(extensions.number, id)).limit(1);
+  if (ext) return ext.number;
+  // An unknown number is not a uuid: querying the uuid column would throw.
+  if (!isUuid(id)) return null;
+  const [byId] = await db.select().from(extensions).where(eq(extensions.id, id)).limit(1);
+  return byId?.number ?? null;
+}
+
 export async function resolveDestination(dest: Dest): Promise<ResolvedInbound> {
   const type = dest.destType || "flow";
   const id = dest.destId ?? null;
@@ -257,16 +273,17 @@ export async function resolveDestination(dest: Dest): Promise<ResolvedInbound> {
     return { kind: "flow", flow };
   }
   if (type === "extension" && id) {
-    const [ext] = await db.select().from(extensions).where(eq(extensions.number, id)).limit(1);
-    if (ext) return { kind: "extension", number: ext.number };
-    const [byId] = await db.select().from(extensions).where(eq(extensions.id, id)).limit(1);
-    if (byId) return { kind: "extension", number: byId.number };
+    const number = await extensionNumberFor(id);
+    if (number) return { kind: "extension", number };
   }
   if (type === "queue" && id) {
-    const [q] =
-      (await db.select().from(queues).where(eq(queues.number, id)).limit(1)).length
-        ? await db.select().from(queues).where(eq(queues.number, id)).limit(1)
-        : await db.select().from(queues).where(eq(queues.id, id)).limit(1);
+    const [byNum] = await db.select().from(queues).where(eq(queues.number, id)).limit(1);
+    // Non-uuid ids (an unknown queue number) must not reach the uuid column.
+    const [q] = byNum
+      ? [byNum]
+      : isUuid(id)
+        ? await db.select().from(queues).where(eq(queues.id, id)).limit(1)
+        : [];
     if (q) return { kind: "queue", number: q.number };
   }
   if ((type === "ring_group" || type === "ringgroup") && id) {
@@ -275,7 +292,9 @@ export async function resolveDestination(dest: Dest): Promise<ResolvedInbound> {
     if (rg) return { kind: "ring_group", number: rg.number };
   }
   if (type === "voicemail" && id) {
-    return { kind: "voicemail", extension: id };
+    // DestPicker stores the extension uuid; the dialplan target is *<number>.
+    const number = await extensionNumberFor(id);
+    return { kind: "voicemail", extension: number ?? id };
   }
   if (type === "schedule" && id) {
     return resolveScheduleDestination(id);
@@ -286,6 +305,7 @@ export async function resolveDestination(dest: Dest): Promise<ResolvedInbound> {
 }
 
 export async function resolveScheduleDestination(scheduleId: string): Promise<ResolvedInbound> {
+  if (!isUuid(scheduleId)) return { kind: "hangup", reason: "no-schedule" };
   const [sched] = await db.select().from(schedules).where(eq(schedules.id, scheduleId));
   if (!sched) return { kind: "hangup", reason: "no-schedule" };
   const status = await evaluateScheduleStatus(scheduleId);
@@ -332,12 +352,18 @@ export async function resolveInbound(
 
   const routes = await db.select().from(inboundRoutes);
   const sorted = [...routes].sort((a, b) => a.priority - b.priority);
-  const candidates = sorted.filter((r) => r.did === did || r.did === "default" || r.did === "_X.");
+  // Providers send the DID as +90212… or 90212…; a route saved either way matches.
+  const bare = (d: string) => d.trim().replace(/^\+/, "");
+  const isDid = (r: { did: string }) => r.did === did || bare(r.did) === bare(did);
+  // "_X." (dialplan-style catch-all) was collected but never selected.
+  const isCatchAll = (r: { did: string }) => r.did === "default" || r.did === "_X.";
+  // A caller pattern is honoured before falling back: a non-matching caller on a
+  // DID whose only route is a VIP pattern goes to the default route, not the VIP one.
   const route =
-    candidates.find((r) => r.did === did && matchCallerPattern(caller, r.callerPattern)) ??
-    candidates.find((r) => r.did === did) ??
-    candidates.find((r) => r.did === "default" && matchCallerPattern(caller, r.callerPattern)) ??
-    candidates.find((r) => r.did === "default") ??
+    sorted.find((r) => isDid(r) && matchCallerPattern(caller, r.callerPattern)) ??
+    sorted.find((r) => isCatchAll(r) && matchCallerPattern(caller, r.callerPattern)) ??
+    sorted.find((r) => isDid(r)) ??
+    sorted.find((r) => isCatchAll(r)) ??
     sorted[0];
   if (!route) {
     const flow = await loadPublishedFlow();
@@ -397,7 +423,11 @@ export async function forwardingOnStatus(
     .select()
     .from(extensionForwarding)
     .where(eq(extensionForwarding.extensionId, ext.id));
-  const rule = rules.find((r) => r.condition === status) ?? rules.find((r) => r.condition === "always");
+  // External targets need mobileForwardAllowed, exactly like resolveExtensionDial
+  // and the dialplan; otherwise a blocked always→mobile rule leaked out here.
+  const usable = rules.filter((r) => r.destType !== "external" || ext.mobileForwardAllowed);
+  const rule =
+    usable.find((r) => r.condition === status) ?? usable.find((r) => r.condition === "always");
   if (!rule) return null;
   return { destType: rule.destType, destId: rule.destId };
 }

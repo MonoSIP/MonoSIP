@@ -1,6 +1,6 @@
 import type { FlowJson } from "@monosip/shared";
 import { SettingsSchema } from "@monosip/shared";
-import { and, eq, gte } from "drizzle-orm";
+import { and, desc, eq, gte, inArray } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { config } from "../config.js";
 import {
@@ -31,6 +31,7 @@ import {
   conditionLeft,
   dialStatusToHandle,
   expandTemplate,
+  getKeyMinDigits,
   jsonPath,
   matchDirectoryExtension,
   menuHasExit,
@@ -115,6 +116,12 @@ function sleep(ms: number) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+/** A node's timeout field: blank / 0 / junk falls back to the default instead of an instant timeout. */
+function positiveMs(v: unknown, def: number): number {
+  const n = Number(v ?? def);
+  return Number.isFinite(n) && n > 0 ? n : def;
+}
+
 /**
  * Keep RTP flowing for `ms` with a near-silent clip (see lib/silence.ts) instead
  * of sleeping: after a silent gap the caller's jitter buffer clips the next
@@ -126,7 +133,9 @@ async function playSilence(channelId: string, ms: number): Promise<void> {
   for (const [i, clipMs] of clips.entries()) {
     const media = await silenceMedia(clipMs).catch(() => null);
     // playAndWait resolves false when the channel is gone or playback could not start
-    if (!media || (await ari.playAndWait(channelId, media, clipMs + 3000)) === false) {
+    // A rejected play (ARI unreachable) must not skip the hangup that follows the tail
+    const ok = media ? await ari.playAndWait(channelId, media, clipMs + 3000).catch(() => false) : false;
+    if (ok === false) {
       await sleep(clips.slice(i).reduce((a, b) => a + b, 0));
       return;
     }
@@ -257,6 +266,8 @@ export async function applyResolved(
   channelId: string,
   resolved: ResolvedInbound,
   vars: Record<string, string>,
+  /** Flow nesting so far: a flow that transfers into a flow counts toward the cap. */
+  depth = 0,
 ): Promise<void> {
   switch (resolved.kind) {
     case "hangup":
@@ -277,7 +288,7 @@ export async function applyResolved(
       await ari.redirect(channelId, `*${resolved.extension}`, "from-internal");
       return;
     case "flow":
-      await runFlowOnChannel(channelId, resolved.flow, vars);
+      await runFlowOnChannel(channelId, resolved.flow, vars, depth);
       return;
   }
 }
@@ -341,8 +352,10 @@ export async function runFlowOnChannel(
   // Defer channel recording until after IVR audio — early MixMonitor/record breaks WebRTC playback
   let recordingStarted = false;
   const startRecordingOnce = async () => {
-    if (recordingStarted) return;
+    // vars travel with the call into a flow it is transferred to: one recording per call
+    if (recordingStarted || vars.__recStarted === "1") return;
     recordingStarted = true;
+    vars.__recStarted = "1";
     try {
       let allowRec = true;
       const extNum = vars.caller || vars.extension || "";
@@ -466,7 +479,7 @@ export async function executeFlowLoop(
         ari.clearDtmfBuffer(channelId);
         const prompt = expandTemplate(String(data.prompt ?? data.text ?? "menu"), vars);
         console.log(`[flow] ${channelId} menu: ${prompt}`);
-        const timeoutMs = Number(data.timeoutMs ?? 12000);
+        const timeoutMs = positiveMs(data.timeoutMs, 12000);
         const maxDigits = Math.max(1, Math.min(12, Number(data.maxDigits ?? 1) || 1));
         const retries = Math.max(0, Math.min(5, Number(data.retries ?? 2) || 0));
         const lang = resolveSpeechLang(data, vars);
@@ -474,7 +487,8 @@ export async function executeFlowLoop(
         // Prompt is spoken in chunks (cached per chunk, so retries are instant);
         // a key pressed while it plays stops it and is taken as the choice.
         let attempt = 0;
-        let chosen: string | null = null;
+        // Every exit of the loop below sets this (it always runs at least once)
+        let chosen = "timeout";
         while (attempt <= retries) {
           let collected = "";
           try {
@@ -522,7 +536,7 @@ export async function executeFlowLoop(
             gender,
           ).catch(() => undefined);
         }
-        handle = chosen ?? "timeout";
+        handle = chosen;
         vars.dtmf = handle;
         console.log(`[flow] ${channelId} DTMF=${handle}`);
         try {
@@ -546,9 +560,9 @@ export async function executeFlowLoop(
       case "get_key": {
         const varName = String(data.name ?? data.variable ?? "digits").trim() || "digits";
         const prompt = expandTemplate(String(data.prompt ?? data.text ?? ""), vars);
-        const timeoutMs = Number(data.timeoutMs ?? 12000);
+        const timeoutMs = positiveMs(data.timeoutMs, 12000);
         const maxDigits = Math.max(1, Math.min(24, Number(data.maxDigits ?? 4) || 4));
-        const minDigits = Math.max(0, Math.min(maxDigits, Number(data.minDigits ?? 1) || 1));
+        const minDigits = Math.min(maxDigits, getKeyMinDigits(data.minDigits));
         const lang = resolveSpeechLang(data, vars);
         const gender = resolveTtsVoice(data, vars);
         console.log(`[flow] ${channelId} get_key → $${varName} max=${maxDigits}`);
@@ -565,7 +579,8 @@ export async function executeFlowLoop(
           firstTimeoutMs: timeoutMs,
           interDigitMs: Number(data.interDigitMs ?? 3000) || 3000,
         });
-        if (!collected || collected.length < minDigits) {
+        // minDigits 0: no entry is fine and continues on next
+        if (collected.length < minDigits) {
           handle = "timeout";
           vars[varName] = collected || "";
           vars.dtmf = "";
@@ -765,7 +780,8 @@ export async function executeFlowLoop(
       }
       case "subflow": {
         const subId = String(data.flowId ?? "");
-        const sub = await loadPublishedFlow(subId || undefined);
+        // No id must not mean "the default flow": that re-ran the Main IVR inside itself
+        const sub = subId ? await loadPublishedFlow(subId) : null;
         if (sub) {
           const subResult = await runFlowOnChannel(channelId, sub, vars, depth + 1, true);
           if (subResult === "left") return "left";
@@ -843,7 +859,8 @@ export async function executeFlowLoop(
         }
         // Non-extension destinations: redirect (no DialStatus edges)
         const resolved = await resolveDestination({ destType, destId: dest });
-        await applyResolved(channelId, resolved, vars);
+        // depth + 1: flow A → transfer to flow A must hit the depth cap, not loop forever
+        await applyResolved(channelId, resolved, vars, depth + 1);
         return "left";
       }
       case "queue": {
@@ -926,6 +943,48 @@ export async function executeFlowLoop(
   if (asSubflow) return "ok";
   await hangupAfterTail(channelId);
   return "left";
+}
+
+/**
+ * Extension a returning caller is sent straight to: the newest pending missed
+ * call within 12h, else the newest outbound dial to them within 12h. Only a
+ * number that is a real extension qualifies. missed_calls.target also holds the
+ * DID of an unanswered inbound call and `qcb:` queue-callback placeholders, and
+ * last_dial_attempts may hold "unknown"; none of those may be dialled as an
+ * extension. Exported for unit testing.
+ */
+export async function findReturnTarget(callerNum: string): Promise<string | null> {
+  if (!callerNum) return null;
+  const since = new Date(Date.now() - 12 * 3600_000);
+  const pendingMissed = await db
+    .select()
+    .from(missedCalls)
+    .where(
+      and(
+        eq(missedCalls.number, callerNum),
+        eq(missedCalls.status, "pending"),
+        gte(missedCalls.at, since),
+      ),
+    )
+    .orderBy(desc(missedCalls.at))
+    .limit(20);
+  const attempts = await db
+    .select()
+    .from(lastDialAttempts)
+    .where(and(eq(lastDialAttempts.number, callerNum), gte(lastDialAttempts.at, since)))
+    .orderBy(desc(lastDialAttempts.at))
+    .limit(1);
+  const candidates = [
+    ...pendingMissed.map((m) => m.target),
+    attempts[0]?.extensionNumber,
+  ].filter((t): t is string => !!t && /^\d{2,8}$/.test(t));
+  if (!candidates.length) return null;
+  const known = await db
+    .select({ number: extensions.number })
+    .from(extensions)
+    .where(inArray(extensions.number, [...new Set(candidates)]));
+  const real = new Set(known.map((e) => e.number));
+  return candidates.find((c) => real.has(c)) ?? null;
 }
 
 /** True when `number` has its own from-internal extension (not the _X. catch-all). */
@@ -1053,6 +1112,8 @@ export function attachFlowRuntime(): void {
   // Finalize CDR when channel truly dies (after dialplan Dial/redirect)
   ari.on("channelDestroyed", (channelId: string) => {
     void (async () => {
+      // A transfer that was answered never comes back as dial-failed
+      pendingTransfers.delete(channelId);
       try {
         const { cdrEnd, cdrIsOpen } = await import("../lib/cdr.js");
         if (cdrIsOpen(channelId)) await cdrEnd(channelId);
@@ -1166,34 +1227,8 @@ export function attachFlowRuntime(): void {
             }
 
             // Return-to-caller: pending missed (12h) or last outbound dial within 12h
-            const sinceMissed = new Date(Date.now() - 12 * 3600_000);
-            const sinceDial = new Date(Date.now() - 12 * 3600_000);
-            const pendingMissed = await db
-              .select()
-              .from(missedCalls)
-              .where(
-                and(
-                  eq(missedCalls.number, callerNum),
-                  eq(missedCalls.status, "pending"),
-                  gte(missedCalls.at, sinceMissed),
-                ),
-              )
-              .limit(1);
-            const attempts = await db
-              .select()
-              .from(lastDialAttempts)
-              .where(
-                and(
-                  eq(lastDialAttempts.number, callerNum),
-                  gte(lastDialAttempts.at, sinceDial),
-                ),
-              )
-              .limit(1);
-            const targetExt =
-              pendingMissed[0]?.target && /^\d{2,8}$/.test(pendingMissed[0].target)
-                ? pendingMissed[0].target
-                : attempts[0]?.extensionNumber;
-            if (targetExt && !String(targetExt).startsWith("qcb:")) {
+            const targetExt = await findReturnTarget(callerNum);
+            if (targetExt) {
               console.log(`[flow] return-caller ${callerNum} → ${targetExt}`);
               // Only mark the matching pending row(s) for this extension — not qcb: callbacks
               await db

@@ -60,6 +60,7 @@ import { ari } from "../asterisk/ari.js";
 import { config } from "../config.js";
 import { dispatchWebhooks } from "../lib/webhooks.js";
 import { csvCell } from "../lib/csv.js";
+import { dialNumberConflict, onlyGiven } from "./admin-extensions.js";
 
 async function admin(req: Parameters<typeof requireAdmin>[0], reply: Parameters<typeof requireAdmin>[1]) {
   return requireAdmin(req, reply);
@@ -81,6 +82,34 @@ export function numberSearch(raw: string | undefined): string | null {
   const v = (raw ?? "").replace(/[\s()+-]/g, "");
   return v ? v.replace(/[%_\\]/g, "") : null;
 }
+
+/** Directory every prompt WAV is written to (lib/tts writePromptWav). */
+function promptSoundsDir(): string {
+  return path.resolve(config.asterisk.configDir, "sounds", "monosip");
+}
+
+/**
+ * A prompt's file must live in the prompt sounds directory. The path is stored
+ * per row and later streamed and unlinked, so an arbitrary path would let the
+ * panel read or delete any file the API can reach.
+ */
+export function isPromptFilePath(filePath: string): boolean {
+  const rel = path.relative(promptSoundsDir(), path.resolve(filePath));
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+/**
+ * A hold-music class directory must sit inside the MOH root. mohClassDir keeps
+ * "." and ".." as they are, which would point at the MOH root or the whole
+ * Asterisk config directory (and deleting the class removes its directory).
+ */
+export function isMohClassDir(dir: string): boolean {
+  const rel = path.relative(path.resolve(config.asterisk.configDir, "moh"), path.resolve(dir));
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+/** Settings keys whose values are credentials: never copied into the audit log. */
+const SECRET_SETTINGS = ["smtpPassword", "recordingArchiveSftp"] as const;
 
 function cleanList(values: string[] | undefined): string[] {
   return (values ?? []).map((v) => v.trim()).filter(Boolean);
@@ -136,7 +165,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
 
   app.post("/api/v1/admin/trunks", async (req, reply) => {
     const actor = await admin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const body = TrunkCreateSchema.parse(req.body);
     const [row] = await db
       .insert(trunks)
@@ -165,9 +194,9 @@ export async function adminResourceRoutes(app: FastifyInstance) {
 
   app.patch("/api/v1/admin/trunks/:id", async (req, reply) => {
     const actor = await admin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const { id } = req.params as { id: string };
-    const body = TrunkCreateSchema.partial().parse(req.body);
+    const body = onlyGiven(TrunkCreateSchema.partial().parse(req.body), req.body);
     const patch: Record<string, unknown> = { ...body };
     delete patch.secret;
     if (body.secret) patch.secretEnc = encrypt(body.secret);
@@ -178,11 +207,12 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     // An empty body leaves `patch` empty, and drizzle throws "No values to set"
     // on an empty .set().
     if (!Object.keys(patch).length) {
-      await tryReloadAsterisk();
       const [current] = await db.select().from(trunks).where(eq(trunks.id, id));
+      if (!current) return reply.code(404).send({ error: "Not found" });
       return { ...current, secretEnc: undefined };
     }
     const [row] = await db.update(trunks).set(patch).where(eq(trunks.id, id)).returning();
+    if (!row) return reply.code(404).send({ error: "Not found" });
     await tryReloadAsterisk();
     return { ...row, secretEnc: undefined };
   });
@@ -251,7 +281,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     if (!(await admin(req, reply))) return;
     const { kind, id } = req.params as { kind: string; id: string };
     if (kind === "inbound") {
-      const body = InboundRouteSchema.partial().parse(req.body);
+      const body = onlyGiven(InboundRouteSchema.partial().parse(req.body), req.body);
       if (!Object.keys(body).length) return reply.code(400).send({ error: "No fields to update" });
       const [row] = await db.update(inboundRoutes).set(body).where(eq(inboundRoutes.id, id)).returning();
       if (!row) return reply.code(404).send({ error: "Not found" });
@@ -259,7 +289,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
       return row;
     }
     if (kind === "outbound") {
-      const body = OutboundRouteSchema.partial().parse(req.body);
+      const body = onlyGiven(OutboundRouteSchema.partial().parse(req.body), req.body);
       if (!Object.keys(body).length) return reply.code(400).send({ error: "No fields to update" });
       const [row] = await db.update(outboundRoutes).set(body).where(eq(outboundRoutes.id, id)).returning();
       if (!row) return reply.code(404).send({ error: "Not found" });
@@ -273,7 +303,8 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     if (!(await admin(req, reply))) return;
     const { kind, id } = req.params as { kind: string; id: string };
     if (kind === "inbound") await db.delete(inboundRoutes).where(eq(inboundRoutes.id, id));
-    else await db.delete(outboundRoutes).where(eq(outboundRoutes.id, id));
+    else if (kind === "outbound") await db.delete(outboundRoutes).where(eq(outboundRoutes.id, id));
+    else return reply.code(400).send({ error: "kind must be inbound or outbound" });
     await tryReloadAsterisk();
     return { ok: true };
   });
@@ -312,6 +343,8 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   app.post("/api/v1/admin/ring-groups", async (req, reply) => {
     if (!(await admin(req, reply))) return;
     const body = RingGroupSchema.parse(req.body);
+    const clash = await dialNumberConflict(body.number);
+    if (clash) return reply.code(409).send({ error: clash });
     const [row] = await db
       .insert(ringGroups)
       .values({
@@ -339,8 +372,12 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   app.patch("/api/v1/admin/ring-groups/:id", async (req, reply) => {
     if (!(await admin(req, reply))) return;
     const { id } = req.params as { id: string };
-    const body = RingGroupSchema.partial().parse(req.body);
+    const body = onlyGiven(RingGroupSchema.partial().parse(req.body), req.body);
     const { memberIds, ...rest } = body;
+    if (rest.number !== undefined) {
+      const clash = await dialNumberConflict(rest.number, { kind: "ring_group", id });
+      if (clash) return reply.code(409).send({ error: clash });
+    }
     // A members-only PATCH leaves `rest` empty, and drizzle throws
     // "No values to set" on an empty .set().
     if (Object.keys(rest).length) {
@@ -385,6 +422,8 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     if (!(await admin(req, reply))) return;
     const body = QueueSchema.parse(req.body);
     const { members, ...rest } = body;
+    const clash = await dialNumberConflict(rest.number);
+    if (clash) return reply.code(409).send({ error: clash });
     const [row] = await db.insert(queues).values(rest).returning();
     if (members.length) {
       await db.insert(queueMembers).values(
@@ -403,8 +442,12 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   app.patch("/api/v1/admin/queues/:id", async (req, reply) => {
     if (!(await admin(req, reply))) return;
     const { id } = req.params as { id: string };
-    const body = QueueSchema.partial().parse(req.body);
+    const body = onlyGiven(QueueSchema.partial().parse(req.body), req.body);
     const { members, ...rest } = body;
+    if (rest.number !== undefined) {
+      const clash = await dialNumberConflict(rest.number, { kind: "queue", id });
+      if (clash) return reply.code(409).send({ error: clash });
+    }
     // A members-only PATCH leaves `rest` empty, and drizzle throws
     // "No values to set" on an empty .set().
     if (Object.keys(rest).length) {
@@ -518,7 +561,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   app.patch("/api/v1/admin/schedules/:id", async (req, reply) => {
     if (!(await admin(req, reply))) return;
     const { id } = req.params as { id: string };
-    const body = ScheduleSchema.partial().parse(req.body);
+    const body = onlyGiven(ScheduleSchema.partial().parse(req.body), req.body);
     const { ranges, overrideUntil, ...rest } = body;
     const patch: Record<string, unknown> = {
       ...rest,
@@ -690,10 +733,12 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     if (!(await admin(req, reply))) return;
     const { id } = req.params as { id: string };
     const draft = FlowJsonSchema.parse(req.body);
-    await db
+    const [row] = await db
       .update(flows)
       .set({ draftJson: draft, updatedAt: new Date() })
-      .where(eq(flows.id, id));
+      .where(eq(flows.id, id))
+      .returning({ id: flows.id });
+    if (!row) return reply.code(404).send({ error: "Not found" });
     return { ok: true };
   });
 
@@ -708,7 +753,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
 
   app.post("/api/v1/admin/flows/:id/publish", async (req, reply) => {
     const actor = await admin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const { id } = req.params as { id: string };
     const [row] = await db.select().from(flows).where(eq(flows.id, id));
     if (!row) return reply.code(404).send({ error: "Not found" });
@@ -876,6 +921,9 @@ export async function adminResourceRoutes(app: FastifyInstance) {
         voice: z.string().max(40).optional(),
       })
       .parse(req.body);
+    if (body.filePath && !isPromptFilePath(body.filePath)) {
+      return reply.code(400).send({ error: "filePath must be inside the prompt sounds directory" });
+    }
     let filePath = body.filePath ?? null;
     const id = crypto.randomUUID();
     if (body.audioBase64) {
@@ -884,14 +932,20 @@ export async function adminResourceRoutes(app: FastifyInstance) {
       filePath = written.filePath;
     } else if (body.synthesize && body.ttsText?.trim()) {
       const { synthesizeSpeech, writePromptWav } = await import("../lib/tts.js");
-      const wav = await synthesizeSpeech(
-        body.ttsText,
-        body.language,
-        body.lengthScale ?? 1.05,
-        body.voice || "female",
-      );
-      const written = await writePromptWav(id, wav);
-      filePath = written.filePath;
+      // Same contract as /prompts/:id/synthesize: an unreachable TTS engine is a
+      // 503 the panel can show, not an unhandled 500.
+      try {
+        const wav = await synthesizeSpeech(
+          body.ttsText,
+          body.language,
+          body.lengthScale ?? 1.05,
+          body.voice || "female",
+        );
+        const written = await writePromptWav(id, wav);
+        filePath = written.filePath;
+      } catch (e) {
+        return reply.code(503).send({ error: (e as Error).message });
+      }
     }
     const [row] = await db
       .insert(prompts)
@@ -960,7 +1014,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   /** Multipart audio upload — create new prompt. */
   app.post("/api/v1/admin/prompts/upload", async (req, reply) => {
     const actor = await admin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     // A non-multipart body makes req.file() throw; treat it as a missing file
     // so the caller gets 400 instead of an unhandled 500.
     const file = await req
@@ -1010,7 +1064,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
 
   app.post("/api/v1/admin/prompts/:id/upload", async (req, reply) => {
     const actor = await admin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const { id } = req.params as { id: string };
     const [existing] = await db.select().from(prompts).where(eq(prompts.id, id));
     if (!existing) return reply.code(404).send({ error: "Not found" });
@@ -1059,7 +1113,9 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     }
     if (!filePath) return reply.code(404).send({ error: "No audio" });
     const { createReadStream, existsSync } = await import("node:fs");
-    if (!existsSync(filePath)) return reply.code(404).send({ error: "File missing" });
+    if (!isPromptFilePath(filePath) || !existsSync(filePath)) {
+      return reply.code(404).send({ error: "File missing" });
+    }
     const ext = filePath.split(".").pop()?.toLowerCase() ?? "wav";
     reply.header("content-type", ext === "wav" ? "audio/wav" : "application/octet-stream");
     return reply.send(createReadStream(filePath));
@@ -1071,7 +1127,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     const { id } = req.params as { id: string };
     const [row] = await db.select().from(prompts).where(eq(prompts.id, id));
     if (row) {
-      if (row.filePath) {
+      if (row.filePath && isPromptFilePath(row.filePath)) {
         const { unlink } = await import("node:fs/promises");
         await unlink(row.filePath).catch(() => undefined);
       }
@@ -1621,6 +1677,10 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     // Class names are Asterisk section names ([name]) and directory names: one per name.
     const key = body.name.toLowerCase();
     if (key === "default") return reply.code(409).send({ error: "“default” is the built-in hold music class" });
+    const { mohClassDir } = await import("../lib/moh-audio.js");
+    if (!isMohClassDir(mohClassDir(body.name))) {
+      return reply.code(400).send({ error: "Invalid hold music class name" });
+    }
     const existing = await db.select({ name: mohClasses.name }).from(mohClasses);
     if (existing.some((m) => m.name.trim().toLowerCase() === key)) {
       return reply.code(409).send({ error: `A hold music class named “${body.name}” already exists` });
@@ -1652,8 +1712,8 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     const sameName = (await db.select({ name: mohClasses.name }).from(mohClasses)).some(
       (m) => m.name.trim().toLowerCase() === row.name.trim().toLowerCase(),
     );
-    if (!sameName) {
-      const { mohClassDir } = await import("../lib/moh-audio.js");
+    const { mohClassDir } = await import("../lib/moh-audio.js");
+    if (!sameName && isMohClassDir(mohClassDir(row.name))) {
       const { rm } = await import("node:fs/promises");
       await rm(mohClassDir(row.name), { recursive: true, force: true }).catch(() => undefined);
     }
@@ -1699,9 +1759,17 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   app.get("/api/v1/admin/moh/:id/files/:filename/stream", async (req, reply) => {
     if (!(await admin(req, reply))) return;
     const { id, filename } = req.params as { id: string; filename: string };
-    const decoded = decodeURIComponent(filename);
+    // Params arrive decoded already; a second decode throws on a literal "%".
+    const decoded = (() => {
+      try {
+        return decodeURIComponent(filename);
+      } catch {
+        return filename;
+      }
+    })();
     const safe = decoded.replace(/[/\\]/g, "");
-    if (!safe) return reply.code(400).send({ error: "Invalid filename" });
+    // "." / ".." would name the class directory or its parent, not a track.
+    if (!safe || /^\.+$/.test(safe)) return reply.code(400).send({ error: "Invalid filename" });
     const [row] = await db.select().from(mohClasses).where(eq(mohClasses.id, id));
     if (!row) return reply.code(404).send({ error: "Not found" });
     const { mohClassDir } = await import("../lib/moh-audio.js");
@@ -1779,7 +1847,8 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     if (q.direction) clauses.push(eq(cdr.direction, q.direction));
     const where = clauses.length ? and(...clauses) : undefined;
     const paged = pageParams(q);
-    const lim = paged ? paged.pageSize : Math.min(Number(q.limit ?? 500), 2000);
+    // A non-numeric or non-positive ?limit falls back to the default instead of LIMIT NaN.
+    const lim = paged ? paged.pageSize : Math.min(Math.max(1, Math.floor(Number(q.limit)) || 500), 2000);
     const rows = await db
       .select()
       .from(cdr)
@@ -1940,8 +2009,9 @@ export async function adminResourceRoutes(app: FastifyInstance) {
 
   app.get("/api/v1/admin/recordings/:id/stream", async (req, reply) => {
     const actor = await admin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const { id } = req.params as { id: string };
+    if (!z.guid().safeParse(id).success) return reply.code(404).send({ error: "Not found" });
     const [rec] = await db.select().from(recordings).where(eq(recordings.id, id));
     if (!rec) return reply.code(404).send({ error: "Not found" });
     const { createReadStream, existsSync, statSync } = await import("node:fs");
@@ -1966,8 +2036,9 @@ export async function adminResourceRoutes(app: FastifyInstance) {
 
   app.get("/api/v1/admin/recordings/:id/download", async (req, reply) => {
     const actor = await admin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const { id } = req.params as { id: string };
+    if (!z.guid().safeParse(id).success) return reply.code(404).send({ error: "Not found" });
     const [rec] = await db.select().from(recordings).where(eq(recordings.id, id));
     if (!rec) return reply.code(404).send({ error: "Not found" });
     const { createReadStream, existsSync } = await import("node:fs");
@@ -2103,7 +2174,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
 
   app.post("/api/v1/admin/live/calls/:id/spy", async (req, reply) => {
     const actor = await admin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const { id } = req.params as { id: string };
     const body = z
       .object({
@@ -2269,8 +2340,8 @@ export async function adminResourceRoutes(app: FastifyInstance) {
 
   app.patch("/api/v1/admin/settings", async (req, reply) => {
     const actor = await admin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
-    const body = SettingsSchema.partial().parse(req.body);
+    if (!actor) return;
+    const body = onlyGiven(SettingsSchema.partial().parse(req.body), req.body);
     // Normalize blank hostname/email to null
     if (body.hostname !== undefined) {
       body.hostname = body.hostname?.trim() ? body.hostname.trim().toLowerCase() : null;
@@ -2286,10 +2357,14 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     const next = SettingsSchema.parse({ ...(row?.data as object), ...body });
     if (row) await db.update(settings).set({ data: next }).where(eq(settings.id, 1));
     else await db.insert(settings).values({ id: 1, data: next });
+    const audited: Record<string, unknown> = { ...body };
+    for (const key of SECRET_SETTINGS) {
+      if (audited[key]) audited[key] = "(changed)";
+    }
     await writeAudit({
       actor: actor as never,
       action: "settings.update",
-      after: body,
+      after: audited,
       ip: req.ip,
     });
     if (body.stunEnabled !== undefined || body.stunServers !== undefined) {
@@ -2358,7 +2433,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
 
   app.post("/api/v1/admin/secrets", async (req, reply) => {
     const actor = await admin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const body = z.object({ name: z.string().min(1).max(100), value: z.string().min(1) }).parse(req.body);
     const [row] = await db
       .insert(secrets)
@@ -2376,7 +2451,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
 
   app.delete("/api/v1/admin/secrets/:id", async (req, reply) => {
     const actor = await admin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const { id } = req.params as { id: string };
     await db.delete(secrets).where(eq(secrets.id, id));
     await writeAudit({
@@ -2689,7 +2764,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   /** Run recording archive once (local path + optional SFTP). */
   app.post("/api/v1/admin/archive/run", async (req, reply) => {
     const actor = await admin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const { runRecordingArchive } = await import("../jobs/archive.js");
     const n = await runRecordingArchive();
     await writeAudit({
@@ -2718,7 +2793,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
 
   app.post("/api/v1/admin/backups/restore", async (req, reply) => {
     const actor = await admin(req, reply);
-    if (!actor || "statusCode" in (actor as object)) return;
+    if (!actor) return;
     const body = z
       .object({
         settings: z.array(z.any()).optional(),
@@ -2769,8 +2844,12 @@ export async function adminResourceRoutes(app: FastifyInstance) {
           username: t.username ?? null,
           secretEnc: t.secretEnc ?? t.secret_enc ?? null,
           callerId: t.callerId ?? t.caller_id ?? null,
+          fromDomain: t.fromDomain ?? t.from_domain ?? null,
+          outboundProxy: t.outboundProxy ?? t.outbound_proxy ?? null,
+          register: t.register ?? true,
           codecs: t.codecs ?? ["ulaw", "alaw", "opus"],
           maxChannels: t.maxChannels ?? t.max_channels ?? 10,
+          notes: t.notes ?? null,
           enabled: t.enabled ?? true,
         };
         if (ex) await db.update(trunks).set(row).where(eq(trunks.id, t.id));
@@ -2782,8 +2861,11 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     if (body.flows?.length) {
       for (const f of body.flows) {
         const [ex] = await db.select().from(flows).where(eq(flows.id, f.id));
+        const extensionNumber = f.extensionNumber ?? f.extension_number;
         const row = {
           name: f.name,
+          // Older backups carry no dial number: keep the current one then.
+          ...(extensionNumber !== undefined ? { extensionNumber } : {}),
           draftJson: f.draftJson ?? f.draft_json ?? emptyFlow(),
           publishedVersionId: f.publishedVersionId ?? f.published_version_id ?? null,
           updatedAt: new Date(),
@@ -2861,6 +2943,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
       for (const e of body.extensions) {
         const [ex] = await db.select().from(extensions).where(eq(extensions.id, e.id));
         if (!ex) continue; // do not create extensions from backup (secrets/passwords)
+        restored += 1;
         await db
           .update(extensions)
           .set({
@@ -2871,7 +2954,6 @@ export async function adminResourceRoutes(app: FastifyInstance) {
           })
           .where(eq(extensions.id, e.id));
       }
-      restored += body.extensions.length;
     }
 
     await writeAudit({
@@ -2996,8 +3078,8 @@ export async function adminResourceRoutes(app: FastifyInstance) {
         scheduleId: z.guid().optional(),
         items: z.array(
           z.object({
-            date: z.string(),
-            name: z.string(),
+            date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+            name: z.string().min(1),
             halfDay: z.boolean().optional(),
           }),
         ),
@@ -3124,14 +3206,16 @@ export async function adminResourceRoutes(app: FastifyInstance) {
       .parse(req.body);
     const errors = validateFlow(body.draftJson as never);
     if (errors.length) return reply.code(400).send({ error: "Invalid flow", errors });
-    await db
+    const [row] = await db
       .update(flows)
       .set({
         draftJson: body.draftJson,
         ...(body.name ? { name: body.name } : {}),
         updatedAt: new Date(),
       })
-      .where(eq(flows.id, id));
+      .where(eq(flows.id, id))
+      .returning({ id: flows.id });
+    if (!row) return reply.code(404).send({ error: "Not found" });
     return { ok: true };
   });
 

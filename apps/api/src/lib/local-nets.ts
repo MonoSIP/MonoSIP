@@ -11,11 +11,14 @@ function ipv4ToInt(ip: string): number | null {
 
 /** True when IPv4 `ip` falls inside `cidr` (`a.b.c.d` or `a.b.c.d/n`). */
 export function ipv4InCidr(ip: string, cidr: string): boolean {
-  const [net, bitsRaw] = cidr.trim().split("/");
+  const c = cidr.trim();
+  const slash = c.indexOf("/");
+  const net = slash < 0 ? c : c.slice(0, slash);
+  const bitsRaw = slash < 0 ? "" : c.slice(slash + 1);
   const ipN = ipv4ToInt(ip);
-  const netN = ipv4ToInt(net ?? "");
+  const netN = ipv4ToInt(net);
   if (ipN === null || netN === null) return false;
-  const bits = bitsRaw === undefined || bitsRaw === "" ? 32 : Number(bitsRaw);
+  const bits = bitsRaw === "" ? 32 : Number(bitsRaw);
   if (!Number.isInteger(bits) || bits < 0 || bits > 32) return false;
   if (bits === 0) return true;
   const mask = bits === 32 ? 0xffffffff : (~0 << (32 - bits)) >>> 0;
