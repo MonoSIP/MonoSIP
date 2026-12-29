@@ -10,8 +10,8 @@ export const site = {
   release: `${repo}/releases/tag/v${version}`,
   sourceZip: `${repo}/archive/refs/tags/v${version}.zip`,
   image: `ghcr.io/monosip/monosip:${version}`,
-  sourceRevision: "5ba292ccfab5b1756d4665629c5f135a5bc7739a",
-  developmentRevision: "5ba292c",
+  sourceRevision: "9d08c4ba18b2c052ec2d83d11d712911f18f7100",
+  developmentRevision: "9d08c4b",
   reviewed: "29 December 2026",
   description:
     "A self-hosted Asterisk PBX for small offices. Connect SIP providers, route calls with visual IVR, and give your team a browser softphone and voicemail inbox. Run it with Docker on your Linux server.",
