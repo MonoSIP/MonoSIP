@@ -58,18 +58,18 @@ const referenceTr = [
 export const highlightsTr = [
   {
     icon: "shield" as const,
-    title: "Yüksek veya kritik açık yok.",
-    text: "Yüksek önemdeki tüm bağımlılık açıkları yamalandı; pnpm audit yüksek veya kritik seviyede bulgu göstermiyor.",
+    title: "Adlar komutlara karışmaz.",
+    text: "Kuyruk, zil grubu, akış ve bekleme müziği adları, trunk kodekleri ve dışarıdan gelen arayan numaraları artık Asterisk komutlarına veya yapılandırmasına olduğu gibi yazılmaz; özel hazırlanmış bir ad sunucuda komut çalıştırabiliyordu.",
   },
   {
-    icon: "network" as const,
-    title: "Sağlamlaştırılmış WebSocket ve yönlendirici.",
-    text: "ws, canlı ve telefon soketlerindeki pong seli bellek tüketmesini kapatır; React Router, rota manifesti DoS’unu ve bir prototype pollution açığını giderir.",
+    icon: "phone" as const,
+    title: "Bekletme ve danışmalı aktarma çalışır.",
+    text: "Tarayıcı telefonundaki bekletme artık çağrıyı gerçekten bekletir; danışmalı aktarma, danışma çağrısını düşürmek yerine iki tarafı birbirine bağlar.",
   },
   {
     icon: "server" as const,
-    title: "Daha sıkı sertifika işleme.",
-    text: "Let’s Encrypt istemcisi subjectAltName ana makine kontrolü ve imza doğrulama düzeltmeleri olan node-forge ile, fetch-signal prototype pollution açığı olmayan bir axios kullanır.",
+    title: "Silmeler ve bağlantılar denetlenir.",
+    text: "Hâlâ kullanılan bir kuyruk, zil grubu, takvim veya trunk silinmez; bir rota veya kuyruk var olmayan bir hedefi gösteremez. Hatalı istekler 500 yerine 400, 404 veya 409 döner.",
   },
 ];
 

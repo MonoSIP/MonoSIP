@@ -45,8 +45,8 @@ export function UpdatesPage({ locale = "en" }: { locale?: Locale }) {
             <h2 id="stable-release">MonoSIP {site.version}</h2>
             <p>
               {L(
-                "Released 29 December 2026 · Linux / AMD64 · MIT",
-                "29 Aralık 2026’da yayımlandı · Linux / AMD64 · MIT",
+                "Released 1 January 2027 · Linux / AMD64 · MIT",
+                "1 Ocak 2027’de yayımlandı · Linux / AMD64 · MIT",
               )}
             </p>
           </div>
@@ -101,7 +101,8 @@ export function UpdatesPage({ locale = "en" }: { locale?: Locale }) {
             <>
               {site.reviewed
                 .replace("November", "Kasım")
-                .replace("December", "Aralık")}{" "}
+                .replace("December", "Aralık")
+                .replace("January", "Ocak")}{" "}
               tarihinde{" "}
               <a href={`${site.repo}/commit/${site.developmentRevision}`}>
                 <code>{site.developmentRevision}</code>
@@ -124,42 +125,42 @@ export function UpdatesPage({ locale = "en" }: { locale?: Locale }) {
           <article>
             <h3>
               {L(
-                "Half-second answers (1.10.1).",
-                "Yarım saniyede cevap (1.10.1).",
+                "A public address that cannot be poisoned.",
+                "Zehirlenemeyen genel adres.",
               )}
             </h3>
             <p>
               {L(
-                "The browser softphone answers and dials as soon as a public ICE candidate is in, instead of waiting 5 s for every STUN server.",
-                "Tarayıcı telefonu, her STUN sunucusu için 5 sn beklemek yerine ilk genel ICE adayı gelince cevaplar ve arar.",
+                "The server adopts its public host only from a signed-in admin and believes X-Forwarded-Host only from a trusted proxy; signing out also closes that session’s live sockets.",
+                "Sunucu genel adresini yalnızca oturum açmış bir yöneticiden alır ve X-Forwarded-Host başlığına yalnızca güvenilen bir vekilden gelirse inanır; çıkış yapmak o oturumun canlı soketlerini de kapatır.",
               )}
             </p>
           </article>
           <article>
             <h3>
               {L(
-                "Fail-closed allowlists (1.10.1).",
-                "Kapalı başarısız izin listeleri (1.10.1).",
+                "Trunks in call records and alerts.",
+                "Çağrı kayıtlarında ve uyarılarda trunk.",
               )}
             </h3>
             <p>
               {L(
-                "A malformed IP rule such as 10.0.0.1/ no longer allows every address, and outbound dial patterns read . and ! as Asterisk does.",
-                "10.0.0.1/ gibi hatalı bir IP kuralı artık her adrese izin vermez; giden arama desenleri . ve ! karakterlerini Asterisk gibi okur.",
+                "Call records name the trunk that carried the call, also after a failover, and a trunk that stops answering is marked down and raises its alert.",
+                "Çağrı kayıtları, yedeğe geçişten sonra da çağrıyı taşıyan trunk’ı gösterir; yanıt vermeyen trunk çalışmıyor olarak işaretlenir ve uyarısı gönderilir.",
               )}
             </p>
           </article>
           <article>
             <h3>
               {L(
-                "Mail, certificates and portal (1.10.1).",
-                "E-posta, sertifika ve portal (1.10.1).",
+                "Clearer admin and portal pages.",
+                "Daha net yönetim ve portal sayfaları.",
               )}
             </h3>
             <p>
               {L(
-                "SMTP over TLS to an IP host works and never hangs, ACME errors are reported, and My recordings says when its list cannot be loaded.",
-                "IP adresli sunucuya TLS ile SMTP çalışır ve asılı kalmaz, ACME hataları bildirilir, Kayıtlarım listesi yüklenemediğinde bunu söyler.",
+                "Pages say when a list cannot be loaded, deletes ask first, the extension CSV opens correctly in Excel, the portal asks for the current password before changing it, and newest-first lists are indexed.",
+                "Sayfalar liste yüklenemediğinde bunu söyler, silmeler önce sorar, dahili CSV dosyası Excel’de doğru açılır, portal parolayı değiştirmeden önce mevcut parolayı ister ve en yeniden eskiye sıralanan listeler indekslidir.",
               )}
             </p>
           </article>

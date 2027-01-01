@@ -1,4 +1,4 @@
-const version = "1.10.2";
+const version = "1.11.0";
 const repo = "https://github.com/MonoSIP/MonoSIP";
 
 export const site = {
@@ -12,7 +12,7 @@ export const site = {
   image: `ghcr.io/monosip/monosip:${version}`,
   sourceRevision: "9d08c4ba18b2c052ec2d83d11d712911f18f7100",
   developmentRevision: "9d08c4b",
-  reviewed: "29 December 2026",
+  reviewed: "1 January 2027",
   description:
     "A self-hosted Asterisk PBX for small offices. Connect SIP providers, route calls with visual IVR, and give your team a browser softphone and voicemail inbox. Run it with Docker on your Linux server.",
 };
@@ -26,18 +26,18 @@ export const sourceDoc = (file: string) =>
 export const releaseHighlights = [
   {
     icon: "shield",
-    title: "No high or critical advisories.",
-    text: "Every high-severity dependency advisory is patched; pnpm audit reports none at high or critical level.",
+    title: "Names stay out of commands.",
+    text: "Queue, ring group, flow and hold-music names, trunk codecs and caller numbers from outside are no longer written into Asterisk commands or config as given; a crafted name could run a command on the server.",
   },
   {
-    icon: "network",
-    title: "Hardened WebSocket and router.",
-    text: "ws closes the pong-flood memory exhaustion on the live and softphone sockets, and React Router fixes a route-manifest DoS and a deserializer prototype pollution.",
+    icon: "phone",
+    title: "Hold and attended transfer work.",
+    text: "Hold in the browser softphone now really holds the call, and an attended transfer connects the two parties instead of dropping the consult call.",
   },
   {
     icon: "server",
-    title: "Stricter certificate handling.",
-    text: "The Let’s Encrypt client gets node-forge with subjectAltName host checks and signature validation fixes, and an axios without the fetch-signal prototype pollution.",
+    title: "Deletes and links are checked.",
+    text: "A queue, ring group, schedule or trunk that is still in use is not deleted, and a route or queue cannot point at something that does not exist. Bad requests answer 400, 404 or 409 instead of 500.",
   },
 ];
 export const referenceDocs = [
