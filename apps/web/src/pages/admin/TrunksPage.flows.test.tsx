@@ -121,6 +121,14 @@ function chip(scope: ReturnType<typeof within>, code: string, index = 0) {
 
 const trunkCalls = () => apiGet.mock.calls.filter(([p]) => p === "/api/v1/admin/trunks").length;
 
+/** Answers the delete confirmation and returns the text it asked. */
+async function confirmDelete() {
+  const ask = await screen.findByRole("alertdialog");
+  const text = ask.textContent ?? "";
+  await userEvent.click(within(ask).getByRole("button", { name: "Delete" }));
+  return text;
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
 });
@@ -140,7 +148,7 @@ describe("TrunksPage list", () => {
     expect(within(row).getByText("Acme <+902120000000>")).toBeInTheDocument();
     expect(within(row).getByText("sip.carrier.net:5080")).toBeInTheDocument();
     expect(within(row).getByText("tls")).toBeInTheDocument();
-    expect(row).toHaveTextContent("registered 12ms");
+    expect(row).toHaveTextContent("Registered 12ms");
     expect(within(row).getByText("common.yes")).toBeInTheDocument();
 
     const ip = screen.getByText("IP peer").closest("tr") as HTMLElement;
@@ -220,7 +228,8 @@ describe("TrunksPage create", () => {
         secret: "s3cret",
       }),
     );
-    expect(toastSuccess).toHaveBeenCalledWith("trunks.add");
+    // The toast says what happened, not the label of the button that was pressed.
+    expect(toastSuccess).toHaveBeenCalledWith("Provider added");
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     await waitFor(() => expect(trunkCalls()).toBeGreaterThan(before));
   });
@@ -357,7 +366,7 @@ describe("TrunksPage edit", () => {
         enabled: true,
       }),
     );
-    expect(toastSuccess).toHaveBeenCalledWith("common.save");
+    expect(toastSuccess).toHaveBeenCalledWith("Saved");
   });
 
   it("sends a newly typed secret on edit", async () => {
@@ -426,6 +435,7 @@ describe("TrunksPage edit", () => {
     await screen.findByRole("dialog");
     // The modal makes the table inert to pointer users; drive the handler directly.
     fireEvent.click(within(row).getByRole("button", { name: "common.delete", hidden: true }));
+    await confirmDelete();
 
     await waitFor(() => expect(apiDelete).toHaveBeenCalledWith("/api/v1/admin/trunks/t1"));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
@@ -449,7 +459,7 @@ describe("TrunksPage row actions", () => {
     renderPage();
 
     await userEvent.click(await screen.findByRole("button", { name: "trunks.disable" }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Error: locked"));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("locked"));
   });
 
   it("announces the probed status with and without latency", async () => {
@@ -467,9 +477,9 @@ describe("TrunksPage row actions", () => {
     });
 
     await userEvent.click(await screen.findByRole("button", { name: "trunks.status" }));
-    await waitFor(() => expect(toastMessage).toHaveBeenCalledWith("reachable · 0ms"));
+    await waitFor(() => expect(toastMessage).toHaveBeenCalledWith("Reachable · 0ms"));
     await userEvent.click(screen.getByRole("button", { name: "trunks.status" }));
-    await waitFor(() => expect(toastMessage).toHaveBeenCalledWith("unreachable"));
+    await waitFor(() => expect(toastMessage).toHaveBeenCalledWith("Unreachable"));
     expect(apiGet).toHaveBeenCalledWith("/api/v1/admin/trunks/t1/status");
   });
 
@@ -493,11 +503,73 @@ describe("TrunksPage row actions", () => {
     renderPage();
 
     await userEvent.click(await screen.findByRole("button", { name: "common.delete" }));
-    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("common.delete"));
+    // Nothing is deleted until the question naming the trunk is answered.
+    await screen.findByRole("alertdialog");
+    expect(apiDelete).not.toHaveBeenCalled();
+    expect(await confirmDelete()).toContain("trunk Main SIP");
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Trunk deleted"));
     await waitFor(() => expect(trunkCalls()).toBe(2));
 
     await userEvent.click(await screen.findByRole("button", { name: "common.delete" }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Error: in use by a route"));
+    await confirmDelete();
+    // The server's own words (which route still uses the trunk) reach the user.
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("in use by a route"));
+  });
+
+  it("keeps the trunk when the confirmation is cancelled", async () => {
+    seed();
+    renderPage();
+
+    await userEvent.click(await screen.findByRole("button", { name: "common.delete" }));
+    const ask = await screen.findByRole("alertdialog");
+    await userEvent.click(within(ask).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(apiDelete).not.toHaveBeenCalled();
+  });
+
+  it("shows a load error with a retry instead of an empty table when the list request fails", async () => {
+    let fail = true;
+    apiGet.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/admin/trunks") {
+        if (fail) throw new Error("Internal error");
+        return [{ id: "t9", name: "Back", host: "h.example", port: 5060, transport: "udp", authType: "ip", enabled: true, status: "lagged" }];
+      }
+      if (path === "/api/v1/admin/settings") return {};
+      return [];
+    });
+    renderPage();
+
+    const alert = await screen.findByRole("alert");
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    fail = false;
+    await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    const row = (await screen.findByText("Back")).closest("tr") as HTMLElement;
+    // A status without a readable name is shown as stored.
+    expect(row).toHaveTextContent("lagged");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("flags a host that is not a host name or address and refuses to send it", async () => {
+    seed();
+    renderPage();
+    const d = await openCreate();
+
+    await userEvent.type(d.getByLabelText("trunks.name"), "Bad");
+    const host = d.getByLabelText("trunks.host");
+    await userEvent.type(host, "bad host name!!");
+    expect(host).toHaveAttribute("aria-invalid", "true");
+    expect(d.getByText("Host must be a host name or an IP address")).toBeInTheDocument();
+    await userEvent.type(d.getByLabelText(/^trunks.secret/), "s3cret");
+    submit(d);
+
+    expect(toastError).toHaveBeenCalledWith("Host must be a host name or an IP address");
+    expect(apiPost).not.toHaveBeenCalled();
+
+    // An IPv6 literal and a plain name are both fine.
+    await userEvent.clear(host);
+    await userEvent.type(host, "[[2001:db8::1]");
+    expect(host).toHaveAttribute("aria-invalid", "false");
+    expect(d.queryByText("Host must be a host name or an IP address")).not.toBeInTheDocument();
   });
 });
 
@@ -526,7 +598,7 @@ describe("TrunksPage dial policy", () => {
         blockedCountries: ["IR", "TR"],
       }),
     );
-    expect(toastSuccess).toHaveBeenCalledWith("common.save");
+    expect(toastSuccess).toHaveBeenCalledWith("Saved");
     await waitFor(() =>
       expect(apiGet.mock.calls.filter(([p]) => p === "/api/v1/admin/settings").length).toBeGreaterThan(
         settingsCalls,

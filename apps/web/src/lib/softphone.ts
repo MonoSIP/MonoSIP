@@ -778,19 +778,41 @@ export class Softphone {
     this.held = false;
   }
 
+  /**
+   * Hold with a re-INVITE (a=sendonly / a=sendrecv), so the PBX stops sending us the
+   * other party and plays them hold music. Switching the microphone off alone left
+   * them in silence while we could still hear them.
+   */
   async setHold(hold: boolean) {
-    if (!this.session || this.session.state !== SessionState.Established) return;
-    this.held = hold;
-    const sdh = this.session.sessionDescriptionHandler as
-      | { hold?: (h: boolean) => Promise<void>; peerConnection?: RTCPeerConnection }
-      | undefined;
-    if (sdh && typeof sdh.hold === "function") {
-      await sdh.hold(hold);
-    } else {
-      sdh?.peerConnection?.getSenders().forEach((s) => {
-        if (s.track) s.track.enabled = !hold && !this.localMuted;
+    const session = this.session;
+    if (!session || session.state !== SessionState.Established) return;
+    const previous = session.sessionDescriptionHandlerOptionsReInvite;
+    session.sessionDescriptionHandlerOptionsReInvite = { ...previous, hold } as typeof previous;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        session
+          .invite({
+            requestDelegate: {
+              onAccept: () => resolve(),
+              onReject: (response) =>
+                reject(new Error(`${hold ? "Hold" : "Resume"} rejected (${response.message.statusCode ?? "no reply"})`)),
+            },
+          })
+          .catch(reject);
       });
+    } catch (e) {
+      session.sessionDescriptionHandlerOptionsReInvite = previous;
+      throw e;
     }
+    this.held = hold;
+    const pc = (session.sessionDescriptionHandler as { peerConnection?: RTCPeerConnection } | undefined)
+      ?.peerConnection;
+    pc?.getSenders().forEach((s) => {
+      if (s.track) s.track.enabled = !hold && !this.localMuted;
+    });
+    pc?.getReceivers().forEach((r) => {
+      if (r.track) r.track.enabled = !hold;
+    });
   }
 
   get onHold() {
@@ -869,36 +891,30 @@ export class Softphone {
     if (this.consultSession.state !== SessionState.Established) {
       throw new Error("Consult call not answered yet");
     }
-    const original = this.session as Session & {
-      refer?: (
-        uri: ReturnType<typeof UserAgent.makeURI>,
-        options?: { requestOptions?: { extraHeaders?: string[] } },
-      ) => Promise<void>;
-    };
-    const consult = this.consultSession as Session & {
-      dialog?: { id?: { callId?: string; localTag?: string; remoteTag?: string } };
-    };
-    const dialog = consult.dialog;
-    const id = dialog?.id;
-    const remoteUri = (this.consultSession as Session & {
-      remoteIdentity?: { uri?: ReturnType<typeof UserAgent.makeURI> };
-    }).remoteIdentity?.uri;
-    if (!remoteUri || typeof original.refer !== "function") {
-      throw new Error("Attended REFER not supported");
-    }
-    if (id?.callId && id.localTag && id.remoteTag) {
-      const replaces = `${id.callId};to-tag=${id.remoteTag};from-tag=${id.localTag}`;
-      await original.refer(remoteUri, {
-        requestOptions: { extraHeaders: [`Replaces: ${replaces}`] },
-      });
-    } else {
-      await original.refer(remoteUri);
-    }
-    try {
-      await this.consultSession.bye();
-    } catch {
-      /* ignore */
-    }
+    const original = this.session;
+    const consult = this.consultSession;
+    // The consult dialog must travel inside Refer-To (…?Replaces=…), which SIP.js
+    // builds from the session. Sent as a separate header the PBX sees a plain
+    // transfer: it dials the target a second time and nobody is connected.
+    await new Promise<void>((resolve, reject) => {
+      original
+        .refer(consult, {
+          requestDelegate: {
+            onAccept: () => resolve(),
+            onReject: (response) =>
+              reject(new Error(`Transfer rejected (${response.message.statusCode ?? "no reply"})`)),
+          },
+        })
+        .catch(reject);
+    });
+    // The PBX now bridges the two far ends and hangs up both of our legs. Ending
+    // them here at once would destroy the dialog it is replacing, so only clean
+    // up what it left behind.
+    setTimeout(() => {
+      for (const leg of [consult, original]) {
+        if (leg.state === SessionState.Established) void leg.bye().catch(() => undefined);
+      }
+    }, 3000);
     const seconds = this.callStartedAt
       ? Math.max(0, Math.floor((Date.now() - this.callStartedAt) / 1000))
       : 0;

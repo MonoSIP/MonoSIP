@@ -108,7 +108,7 @@ describe("portal smoke tests", () => {
     await screen.findByRole("heading", { name: "nav.myCalls" });
     await waitFor(() => expect(screen.getByText("1111")).toBeInTheDocument());
 
-    await userEvent.click(screen.getByRole("button", { name: "Outbound" }));
+    await userEvent.click(screen.getByRole("button", { name: "portal.callsOutbound" }));
 
     // The inbound peer is gone once the outbound tab filters it out.
     await waitFor(() => expect(screen.queryByText("1111")).not.toBeInTheDocument());
@@ -125,10 +125,10 @@ describe("portal smoke tests", () => {
 
     renderPage(<MyCallsPage />);
     await screen.findByRole("heading", { name: "nav.myCalls" });
-    expect(screen.queryByText("Pending missed")).not.toBeInTheDocument();
+    expect(screen.queryByText("portal.callsPendingMissed")).not.toBeInTheDocument();
 
-    await userEvent.click(screen.getByRole("button", { name: "Missed" }));
-    expect(await screen.findByText("Pending missed")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "portal.callsMissed" }));
+    expect(await screen.findByText("portal.callsPendingMissed")).toBeInTheDocument();
     expect(screen.getByText("3333")).toBeInTheDocument();
     await waitFor(() =>
       expect(post).toHaveBeenCalledWith("/api/v1/me/missed-calls/seen"),
@@ -141,7 +141,7 @@ describe("portal smoke tests", () => {
     expect(await screen.findByText("portal.callsEmpty")).toBeInTheDocument();
     expect(document.querySelector(".vm-empty-wave")).toBeNull();
     expect(document.querySelectorAll(".vm-empty-log > span")).toHaveLength(3);
-    expect(screen.queryByText("Call history")).not.toBeInTheDocument();
+    expect(screen.queryByText("portal.callsHistory")).not.toBeInTheDocument();
   });
 
   it("DirectoryPage lists peers and dials one", async () => {
@@ -164,7 +164,7 @@ describe("portal smoke tests", () => {
     expect(await screen.findByText("portal.directoryEmpty")).toBeInTheDocument();
     expect(document.querySelector(".vm-empty-wave")).toBeNull();
     expect(document.querySelectorAll(".vm-empty-book > span")).toHaveLength(3);
-    expect(screen.queryByText("Extensions")).not.toBeInTheDocument();
+    expect(screen.queryByText("portal.directoryTitle")).not.toBeInTheDocument();
   });
 
   it("DirectoryPage disables the dial button for a DND peer", async () => {

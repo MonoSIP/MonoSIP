@@ -24,7 +24,11 @@
     "back": "Geri",
     "yes": "Evet",
     "no": "Hayır",
-    "add": "Ekle"
+    "add": "Ekle",
+    "clear": "Temizle",
+    "close": "Kapat",
+    "deleting": "Siliniyor…",
+    "menu": "Menü"
   },
   "auth": {
     "adminLogin": "Yönetici girişi",
@@ -34,7 +38,12 @@
     "extension": "Dahili",
     "totp": "Doğrulama kodu",
     "signIn": "Giriş yap",
-    "invalid": "Geçersiz kimlik bilgileri"
+    "invalid": "Geçersiz kimlik bilgileri",
+    "totpRequired": "Doğrulama uygulamanızdaki 6 haneli kodu girin",
+    "tooManyAttempts": "Çok fazla hatalı giriş denemesi yapıldı. Daha sonra tekrar deneyin.",
+    "ipNotAllowed": "Bu ağ adresinden giriş yapılmasına izin verilmiyor.",
+    "totpInvalid": "Doğrulama kodu hatalı. Güncel kodu deneyin.",
+    "network": "Sunucuya ulaşılamadı. Bağlantınızı kontrol edip tekrar deneyin."
   },
   "nav": {
     "dashboard": "Pano",
@@ -144,7 +153,11 @@
     "dirOutbound": "Sadece giden",
     "note": "Not",
     "notePlaceholder": "İsteğe bağlı açıklama",
-    "empty": "Henüz blok kalıbı yok."
+    "empty": "Henüz blok kalıbı yok.",
+    "added": "Numara engellendi",
+    "deleted": "Engel kaldırıldı",
+    "deleteWhat": "{{pattern}} engeli",
+    "patternInvalid": "Kalıp: yalnızca rakam, +, * ve ? kullanın"
   },
   "queues": {
     "title": "Kuyruklar",
@@ -292,6 +305,17 @@
     "incoming": "Gelen arama",
     "enterNumber": "Numara girin",
     "transfer": "Aktar",
+    "xferPlaceholder": "Aktarılacak dahili…",
+    "xferBlind": "Doğrudan",
+    "xferConsult": "Danış",
+    "xferComplete": "Tamamla",
+    "xferCancelConsult": "Danışmayı iptal et",
+    "xferDone": "{{target}} numarasına aktarıldı",
+    "xferConsultRinging": "Danışma çalıyor — cevaplanınca Tamamla'ya basın",
+    "xferAttendedDone": "Danışmalı aktarma tamamlandı",
+    "xferConsultCancelled": "Danışma iptal edildi",
+    "xferClose": "Kapat",
+    "backspace": "Sil",
     "clear": "Temizle",
     "recents": "Son aramalar",
     "keypad": "Tuş takımı",
@@ -333,7 +357,36 @@
     "systemDefault": "Sistem varsayılanı",
     "sameAsSpeaker": "Hoparlörle aynı",
     "devicesSaved": "Ses cihazları kaydedildi",
-    "micPermission": "Cihaz listesi için mikrofon izni gerekli"
+    "micPermission": "Cihaz listesi için mikrofon izni gerekli",
+    "dndShort": "Rahatsız etme",
+    "callsAll": "Tümü",
+    "callsInbound": "Gelen",
+    "callsOutbound": "Giden",
+    "callsMissed": "Kaçan",
+    "callsPendingMissed": "Bekleyen kaçan çağrılar",
+    "callsHistory": "Çağrı geçmişi",
+    "directoryTitle": "Dahililer",
+    "greetingGenerating": "Karşılama sesi üretiliyor. Bu işlem 15 saniye kadar sürebilir.",
+    "greetingSaving": "Üretiliyor…",
+    "callStatus": {
+      "ANSWERED": "Cevaplandı",
+      "NOANSWER": "Cevapsız",
+      "NO ANSWER": "Cevapsız",
+      "BUSY": "Meşgul",
+      "FAILED": "Başarısız",
+      "CONGESTION": "Hat yoğun",
+      "CANCEL": "İptal edildi",
+      "CHANUNAVAIL": "Ulaşılamıyor",
+      "pending": "Bekliyor",
+      "returned": "Geri arandı",
+      "ignored": "Yoksayıldı"
+    },
+    "presence": {
+      "online": "Çevrimiçi",
+      "offline": "Çevrimdışı",
+      "busy": "Meşgul",
+      "dnd": "Rahatsız etme"
+    }
   },
   "langs": {
     "en": "İngilizce",
@@ -356,5 +409,33 @@
     "available": "MonoSIP {{version}} hazır",
     "whatsNew": "Yenilikler",
     "dismiss": "Kapat"
+  },
+  "prompts": {
+    "createAndSpeak": "Oluştur + TTS üret",
+    "createWithUpload": "Ses dosyasıyla oluştur",
+    "deleteCacheTitle": "Önbellek kaydı silinsin mi?",
+    "deleteConfirm": "“{{name}}” silinsin mi? Ses dosyası kaldırılır. Bu işlem geri alınamaz.",
+    "deleteTitle": "Anons silinsin mi?",
+    "deleted": "Anons silindi",
+    "generate": "TTS üret",
+    "language": "Dil",
+    "name": "Ad",
+    "nameRequired": "Ad zorunludur",
+    "contentRequired": "Okunacak metni yazın veya bir ses dosyası seçin",
+    "pause": "Duraklat",
+    "play": "Oynat",
+    "saved": "Anons kaydedildi",
+    "synthesized": "TTS sesi üretildi",
+    "ttsOffline": "çevrimdışı",
+    "ttsPlaceholder": "İsteğe bağlı TTS metni — ya da aşağıdan bir WAV yükleyin",
+    "ttsReady": "hazır (EN + TR)",
+    "typeCache": "Önbellek",
+    "typePrompt": "Anons",
+    "uploadHint": "WAV önerilir (mono, 8–22 kHz). En fazla 25 MB. IVR'da doğrudan kullanılır.",
+    "uploadReplace": "Ses yükle",
+    "uploadTitle": "Ses dosyası yükleme",
+    "uploaded": "Ses yüklendi",
+    "voice": "TTS modeli",
+    "chooseFile": "Dosya seç"
   }
 }

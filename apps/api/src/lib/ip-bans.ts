@@ -1,20 +1,24 @@
 import { and, desc, eq, gt, isNull, or } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { ipBans } from "../db/schema.js";
+import { ipInRange } from "./ip-match.js";
 
 export type BanSource = "login" | "fail2ban" | "manual" | "sip-guard";
 
+/** True when an unexpired ban names this address or a range containing it. */
 export async function isIpActivelyBanned(ip: string): Promise<boolean> {
-  const now = new Date();
   const rows = await db
-    .select()
+    .select({ ip: ipBans.ip })
     .from(ipBans)
-    .where(and(eq(ipBans.ip, ip), eq(ipBans.active, true)))
-    .limit(20);
-  for (const r of rows) {
-    if (!r.expiresAt || r.expiresAt > now) return true;
-  }
-  return false;
+    .where(
+      and(
+        eq(ipBans.active, true),
+        or(isNull(ipBans.expiresAt), gt(ipBans.expiresAt, new Date())),
+      ),
+    );
+  // Matched here, not in SQL: a ban may be a CIDR, and the same IPv6 address
+  // has several spellings.
+  return rows.some((r) => ipInRange(ip, r.ip));
 }
 
 export async function upsertIpBan(opts: {
@@ -53,13 +57,14 @@ export async function upsertIpBan(opts: {
   return { id: row.id };
 }
 
-export async function deactivateIpBan(id: string): Promise<boolean> {
+/** Lift a ban. Resolves the address or CIDR it named, or null for an unknown id. */
+export async function deactivateIpBan(id: string): Promise<{ ip: string } | null> {
   const [row] = await db
     .update(ipBans)
     .set({ active: false })
     .where(eq(ipBans.id, id))
     .returning();
-  return !!row;
+  return row ? { ip: row.ip } : null;
 }
 
 export async function listActiveIpBans(limit = 200) {

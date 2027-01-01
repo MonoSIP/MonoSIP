@@ -53,4 +53,14 @@ describe("login-guard", () => {
       vi.useRealTimers();
     }
   });
+
+  it("clearing a CIDR forgets every address inside it and no other", () => {
+    for (const ip of ["10.9.8.1", "10.9.8.200", "10.9.9.1"]) {
+      for (let i = 0; i < 3; i++) recordLoginFailure(ip, { maxRetry: 3 });
+    }
+    clearLoginFailures("10.9.8.0/24");
+    expect(isIpBanned("10.9.8.1", 3)).toBe(false);
+    expect(isIpBanned("10.9.8.200", 3)).toBe(false);
+    expect(isIpBanned("10.9.9.1", 3)).toBe(true);
+  });
 });

@@ -32,10 +32,15 @@ vi.mock("node:fs", async (importOriginal) => {
   return { ...wrapped, default: wrapped };
 });
 
-type FakeChild = EventEmitter & { stdout: PassThrough; stderr: PassThrough; stdin: PassThrough | null };
+type FakeChild = EventEmitter & {
+  stdout: PassThrough;
+  stderr: PassThrough;
+  stdin: PassThrough | null;
+  kill: (signal?: string) => boolean;
+};
 const spawnPlan = vi.hoisted(() => ({
   steps: [] as Array<(child: FakeChild) => void>,
-  calls: [] as Array<{ input: string; stdio: unknown[]; stdinData: Buffer[] }>,
+  calls: [] as Array<{ input: string; stdio: unknown[]; stdinData: Buffer[]; killed: string[] }>,
 }));
 vi.mock("node:child_process", () => ({
   spawn: (_cmd: string, args: string[], opts: { stdio: unknown[] }) => {
@@ -43,7 +48,16 @@ vi.mock("node:child_process", () => ({
     child.stdout = new PassThrough();
     child.stderr = new PassThrough();
     child.stdin = opts.stdio[0] === "pipe" ? new PassThrough() : null;
-    const call = { input: args[args.indexOf("-i") + 1]!, stdio: opts.stdio, stdinData: [] as Buffer[] };
+    const call = {
+      input: args[args.indexOf("-i") + 1]!,
+      stdio: opts.stdio,
+      stdinData: [] as Buffer[],
+      killed: [] as string[],
+    };
+    child.kill = (signal = "SIGTERM") => {
+      call.killed.push(signal);
+      return true;
+    };
     child.stdin?.on("data", (d: Buffer) => call.stdinData.push(d));
     spawnPlan.calls.push(call);
     const step = spawnPlan.steps.shift();
@@ -296,5 +310,79 @@ describe("browserWavBytes", () => {
     tail.writeUInt32LE(0, 196);
     spawnPlan.steps.push(ok(tail));
     expect((await browserWavBytes(src)).equals(pcm)).toBe(true);
+  });
+
+  describe("a stuck or abandoned ffmpeg", () => {
+    const hang = () => undefined;
+    const spawned = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("is killed after the timeout, for the piped attempt and the file retry alike", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const src = file("in.wav", wav({ samples: 100 }));
+      let first: FakeChild | undefined;
+      spawnPlan.steps.push((c) => {
+        first = c;
+      }, hang);
+      const pending = browserWavBytes(src);
+      await spawned();
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(spawnPlan.calls[0]!.killed).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(spawnPlan.calls[0]!.killed).toEqual(["SIGKILL"]);
+      // The killed child's exit arrives afterwards and changes nothing.
+      first!.emit("close", null);
+      await spawned();
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(spawnPlan.calls[1]!.killed).toEqual(["SIGKILL"]);
+      expect((await pending).equals(wav({ samples: 100 }))).toBe(true);
+    });
+
+    it("is killed when the caller aborts, and no retry is started", async () => {
+      const src = file("in.wav", wav({ samples: 100 }));
+      const ac = new AbortController();
+      spawnPlan.steps.push(hang);
+      const pending = browserWavBytes(src, ac.signal);
+      await spawned();
+      ac.abort();
+      expect((await pending).equals(wav({ samples: 100 }))).toBe(true);
+      expect(spawnPlan.calls).toHaveLength(1);
+      expect(spawnPlan.calls[0]!.killed).toEqual(["SIGKILL"]);
+    });
+
+    it("is never started for a caller that is already gone", async () => {
+      const src = file("in.wav", wav({ samples: 100 }));
+      const ac = new AbortController();
+      ac.abort();
+      expect((await browserWavBytes(src, ac.signal)).equals(wav({ samples: 100 }))).toBe(true);
+      expect(spawnPlan.calls).toHaveLength(0);
+    });
+
+    it("is killed when its output pipe fails", async () => {
+      const src = file("in.wav", wav({ samples: 100 }));
+      spawnPlan.steps.push((c) => c.stdout.emit("error", new Error("EPIPE")), ok(pcmOut));
+      expect((await browserWavBytes(src)).equals(pcmOut)).toBe(true);
+      expect(spawnPlan.calls[0]!.killed).toEqual(["SIGKILL"]);
+      expect(spawnPlan.calls[1]!.killed).toEqual([]);
+    });
+
+    it("a finished run keeps no timer and ignores a late error or abort", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const src = file("in.wav", wav({ samples: 100 }));
+      const ac = new AbortController();
+      let child: FakeChild | undefined;
+      spawnPlan.steps.push((c) => {
+        child = c;
+        ok(pcmOut)(c);
+      });
+      expect((await browserWavBytes(src, ac.signal)).equals(pcmOut)).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+      child!.emit("error", new Error("late"));
+      ac.abort();
+      expect(spawnPlan.calls[0]!.killed).toEqual([]);
+    });
   });
 });

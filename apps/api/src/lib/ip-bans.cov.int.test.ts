@@ -48,8 +48,32 @@ describe("ip-bans", () => {
 
   it("deactivates a ban and reports unknown ids", async () => {
     const { id } = await upsertIpBan({ ip: IP, source: "manual" });
-    expect(await deactivateIpBan(id)).toBe(true);
+    expect(await deactivateIpBan(id)).toEqual({ ip: IP });
     expect(await isIpActivelyBanned(IP)).toBe(false);
-    expect(await deactivateIpBan("00000000-0000-0000-0000-000000000000")).toBe(false);
+    expect(await deactivateIpBan("00000000-0000-0000-0000-000000000000")).toBeNull();
+  });
+
+  it("a CIDR ban covers every address inside it, IPv4 and IPv6", async () => {
+    await upsertIpBan({ ip: "203.0.113.128/25", source: "manual" });
+    await upsertIpBan({ ip: "2001:db8:77::/48", source: "manual" });
+    expect(await isIpActivelyBanned("203.0.113.200")).toBe(true);
+    expect(await isIpActivelyBanned("::ffff:203.0.113.129")).toBe(true);
+    expect(await isIpActivelyBanned("203.0.113.5")).toBe(false);
+    expect(await isIpActivelyBanned("2001:db8:77:1::9")).toBe(true);
+    expect(await isIpActivelyBanned("2001:db8:78::9")).toBe(false);
+  });
+
+  it("a single IPv6 ban matches the address however it is written", async () => {
+    await upsertIpBan({ ip: "2001:db8::1", source: "manual" });
+    expect(await isIpActivelyBanned("2001:0db8:0000:0000:0000:0000:0000:0001")).toBe(true);
+    expect(await isIpActivelyBanned("2001:db8::2")).toBe(false);
+  });
+
+  it("an expired or lifted CIDR ban covers nothing", async () => {
+    await upsertIpBan({ ip: "203.0.113.0/24", source: "manual", expiresAt: new Date(Date.now() - 1000) });
+    const { id } = await upsertIpBan({ ip: "198.51.100.0/24", source: "manual" });
+    await deactivateIpBan(id);
+    expect(await isIpActivelyBanned("203.0.113.9")).toBe(false);
+    expect(await isIpActivelyBanned("198.51.100.9")).toBe(false);
   });
 });

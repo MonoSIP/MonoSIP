@@ -5,6 +5,7 @@ const h = vi.hoisted(() => ({
   amiError: null as Error | null,
   cli: [] as string[][],
   cliFails: false,
+  cliOut: "",
 }));
 
 vi.mock("./ami.js", () => ({
@@ -18,7 +19,7 @@ vi.mock("node:child_process", () => ({
   execFile: (cmd: string, args: string[], _opts: unknown, cb: (e: Error | null, out?: unknown) => void) => {
     h.cli.push([cmd, ...args]);
     if (h.cliFails) cb(new Error("asterisk: not found"));
-    else cb(null, { stdout: "", stderr: "" });
+    else cb(null, { stdout: h.cliOut, stderr: "" });
   },
 }));
 
@@ -29,6 +30,7 @@ afterEach(() => {
   h.amiError = null;
   h.cli = [];
   h.cliFails = false;
+  h.cliOut = "";
   vi.restoreAllMocks();
 });
 
@@ -74,16 +76,34 @@ describe("seedDndFromDb", () => {
     { number: "102", dnd: true },
   ];
 
-  it("wipes the DND tree with the CLI, then only puts enabled keys", async () => {
+  const show = (...numbers: string[]) =>
+    [...numbers.map((n) => `/DND/${n}${" ".repeat(40)}: 1`), `${numbers.length} results found.`, ""].join("\n");
+
+  it("never removes a key that stays: only missing keys are put and stale ones deleted", async () => {
+    // 100 is already on, 101 was switched off, 102 is newly on, 555 no longer exists.
+    h.cliOut = show("100", "101", "555");
     await seedDndFromDb(rows);
-    expect(h.cli).toEqual([["asterisk", "-rx", "database deltree DND"]]);
+    expect(h.cli).toEqual([["asterisk", "-rx", "database show DND"]]);
     expect(h.actions).toEqual([
-      { Action: "DBPut", Family: "DND", Key: "100", Val: "1" },
       { Action: "DBPut", Family: "DND", Key: "102", Val: "1" },
+      { Action: "DBDel", Family: "DND", Key: "101" },
+      { Action: "DBDel", Family: "DND", Key: "555" },
     ]);
   });
 
-  it("without a local CLI it deletes the disabled keys one by one", async () => {
+  it("an empty tree gets every enabled key and no delete", async () => {
+    h.cliOut = show();
+    await seedDndFromDb(rows);
+    expect(h.actions.map((a) => `${a.Action}:${a.Key}`)).toEqual(["DBPut:100", "DBPut:102"]);
+  });
+
+  it("nothing to change writes nothing", async () => {
+    h.cliOut = show("100", "102");
+    await seedDndFromDb(rows);
+    expect(h.actions).toEqual([]);
+  });
+
+  it("without a local CLI it sets each key, and never wipes the tree", async () => {
     h.cliFails = true;
     await seedDndFromDb(rows);
     expect(h.actions.map((a) => `${a.Action}:${a.Key}`)).toEqual(["DBPut:100", "DBDel:101", "DBPut:102"]);

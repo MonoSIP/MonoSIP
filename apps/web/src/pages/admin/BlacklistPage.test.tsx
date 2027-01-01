@@ -21,7 +21,8 @@ vi.mock("react-i18next", async (importOriginal) => {
   const actual = await importOriginal<typeof import("react-i18next")>();
   return {
     ...actual,
-    useTranslation: () => ({ t: (k: string) => k, i18n: { language: "en", changeLanguage: vi.fn() } }),
+    // Keys stand in for the copy; a named object is appended so tests can see it.
+    useTranslation: () => ({ t: (k: string, o?: { pattern?: string }) => (o?.pattern ? `${k}:${o.pattern}` : k), i18n: { language: "en", changeLanguage: vi.fn() } }),
   };
 });
 vi.mock("sonner", () => ({
@@ -32,7 +33,14 @@ vi.mock("sonner", () => ({
   },
 }));
 
-import { BlacklistPage } from "./BlacklistPage";
+import { BlacklistPage, isBlockPattern } from "./BlacklistPage";
+
+/** Clicks the row's delete button and returns the confirmation dialog. */
+async function askDelete(text: string) {
+  const row = (await screen.findByText(text)).closest("tr") as HTMLElement;
+  await ue().click(within(row).getByRole("button", { name: "common.delete" }));
+  return screen.findByRole("alertdialog");
+}
 
 let rows: Array<{ id: string; pattern: string; direction: string; note: string | null }>;
 
@@ -52,11 +60,53 @@ describe("BlacklistPage", () => {
   it("lists rows with pattern, direction and a dash for a missing note", async () => {
     renderPage(<BlacklistPage />);
     const row = (await screen.findByText("90532*")).closest("tr") as HTMLElement;
-    expect(within(row).getByText("inbound")).toBeInTheDocument();
+    expect(within(row).getByText("blacklist.dirInbound")).toBeInTheDocument();
     expect(within(row).getByText("spam")).toBeInTheDocument();
     const row2 = screen.getByText("*123*").closest("tr") as HTMLElement;
     expect(within(row2).getByText("—")).toBeInTheDocument();
+    expect(within(row2).getByText("blacklist.dirBoth")).toBeInTheDocument();
     expect(screen.queryByText("blacklist.empty")).not.toBeInTheDocument();
+  });
+
+  it("shows a direction it does not know as stored", async () => {
+    rows = [{ id: "b9", pattern: "111", direction: "sideways", note: null }];
+    renderPage(<BlacklistPage />);
+    expect(await screen.findByText("sideways")).toBeInTheDocument();
+  });
+
+  it("shows an error with a retry, not the empty text, when the list fails to load", async () => {
+    apiGet.mockRejectedValueOnce(new Error("Internal error"));
+    renderPage(<BlacklistPage />);
+    const alert = await screen.findByRole("alert");
+    expect(screen.queryByText("blacklist.empty")).not.toBeInTheDocument();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    await ue().click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("90532*")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("refuses a pattern that is not a number or a wildcard, naming the field", async () => {
+    renderPage(<BlacklistPage />);
+    const user = ue();
+    await user.click(await screen.findByRole("button", { name: "blacklist.add" }));
+    const dialog = await screen.findByRole("dialog");
+    const input = within(dialog).getByLabelText("blacklist.pattern");
+    await user.type(input, "ğüş not a number!!");
+    expect(within(dialog).getByText("blacklist.patternInvalid")).toBeInTheDocument();
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    await user.click(within(dialog).getByRole("button", { name: "common.add" }));
+    expect(toastError).toHaveBeenCalledWith("blacklist.patternInvalid");
+    expect(apiPost).not.toHaveBeenCalled();
+
+    await user.clear(input);
+    await user.type(input, "+90 (532) 111-22*");
+    expect(within(dialog).queryByText("blacklist.patternInvalid")).not.toBeInTheDocument();
+    expect(input).not.toHaveAttribute("aria-invalid");
+  });
+
+  it("accepts numbers and globs, rejects text and bare punctuation", () => {
+    for (const ok of ["05321112233", "+90532*", "*123*", "0850?", "#31#"]) expect(isBlockPattern(ok), ok).toBe(true);
+    for (const bad of ["abc", "ğüş", "12ab", "+", "( )", "5;drop"]) expect(isBlockPattern(bad), bad).toBe(false);
   });
 
   it("shows the empty state when the list is empty", async () => {
@@ -84,7 +134,7 @@ describe("BlacklistPage", () => {
         note: "robocall",
       }),
     );
-    expect(toastSuccess).toHaveBeenCalledWith("common.save");
+    expect(toastSuccess).toHaveBeenCalledWith("blacklist.added");
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     // Invalidation refetches the list.
     await waitFor(() => expect(apiGet.mock.calls.filter((c) => c[0] === "/api/v1/admin/blacklist").length).toBe(2));
@@ -157,22 +207,33 @@ describe("BlacklistPage", () => {
     expect(within(dialog).getByLabelText("blacklist.pattern")).toHaveValue("444*");
   });
 
-  it("deletes a row and refetches", async () => {
+  it("asks before deleting, naming the pattern, and deletes nothing on cancel", async () => {
+    renderPage(<BlacklistPage />);
+    const confirm = await askDelete("90532*");
+    expect(confirm).toHaveTextContent("blacklist.deleteWhat:90532*");
+    expect(apiDelete).not.toHaveBeenCalled();
+    await ue().click(within(confirm).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(apiDelete).not.toHaveBeenCalled();
+  });
+
+  it("deletes a row after confirmation, says so and refetches", async () => {
     apiDelete.mockResolvedValue({ ok: true });
     renderPage(<BlacklistPage />);
-    const row = (await screen.findByText("90532*")).closest("tr") as HTMLElement;
-    await ue().click(within(row).getByRole("button", { name: "common.delete" }));
+    const confirm = await askDelete("90532*");
+    await ue().click(within(confirm).getByRole("button", { name: "Delete" }));
     await waitFor(() => expect(apiDelete).toHaveBeenCalledWith("/api/v1/admin/blacklist/b1"));
-    expect(toastSuccess).toHaveBeenCalledWith("common.delete");
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("blacklist.deleted"));
     await waitFor(() => expect(apiGet.mock.calls.filter((c) => c[0] === "/api/v1/admin/blacklist").length).toBe(2));
   });
 
-  it("toasts the error when a delete fails", async () => {
+  it("shows the server's message when a delete fails, and reloads the list", async () => {
     apiDelete.mockRejectedValue(new Error("Not found"));
     renderPage(<BlacklistPage />);
-    const row = (await screen.findByText("90532*")).closest("tr") as HTMLElement;
-    await ue().click(within(row).getByRole("button", { name: "common.delete" }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Error: Not found"));
+    const confirm = await askDelete("90532*");
+    await ue().click(within(confirm).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Not found"));
     expect(toastSuccess).not.toHaveBeenCalled();
+    await waitFor(() => expect(apiGet.mock.calls.filter((c) => c[0] === "/api/v1/admin/blacklist").length).toBe(2));
   });
 });

@@ -24,7 +24,11 @@
     "back": "Back",
     "yes": "Yes",
     "no": "No",
-    "add": "Add"
+    "add": "Add",
+    "clear": "Clear",
+    "close": "Close",
+    "deleting": "Deleting…",
+    "menu": "Menu"
   },
   "auth": {
     "adminLogin": "Admin sign in",
@@ -34,7 +38,12 @@
     "extension": "Extension",
     "totp": "Authenticator code",
     "signIn": "Sign in",
-    "invalid": "Invalid credentials"
+    "invalid": "Invalid credentials",
+    "totpRequired": "Enter the 6-digit code from your authenticator app",
+    "tooManyAttempts": "Too many failed sign-in attempts. Try again later.",
+    "ipNotAllowed": "Sign-in is not allowed from this network address.",
+    "totpInvalid": "The authenticator code is wrong. Try the current code.",
+    "network": "Could not reach the server. Check the connection and try again."
   },
   "nav": {
     "dashboard": "Dashboard",
@@ -144,7 +153,11 @@
     "dirOutbound": "Outbound only",
     "note": "Note",
     "notePlaceholder": "Optional reason",
-    "empty": "No blocked patterns yet."
+    "empty": "No blocked patterns yet.",
+    "added": "Number blocked",
+    "deleted": "Block removed",
+    "deleteWhat": "block {{pattern}}",
+    "patternInvalid": "Pattern: use digits, +, * and ? only"
   },
   "queues": {
     "title": "Queues",
@@ -292,6 +305,17 @@
     "incoming": "Incoming call",
     "enterNumber": "Enter a number",
     "transfer": "Transfer",
+    "xferPlaceholder": "Transfer to extension…",
+    "xferBlind": "Blind",
+    "xferConsult": "Consult",
+    "xferComplete": "Complete",
+    "xferCancelConsult": "Cancel consult",
+    "xferDone": "Transferred to {{target}}",
+    "xferConsultRinging": "Consult ringing — Complete when answered",
+    "xferAttendedDone": "Attended transfer done",
+    "xferConsultCancelled": "Consult cancelled",
+    "xferClose": "Close",
+    "backspace": "Backspace",
     "clear": "Clear",
     "recents": "Recents",
     "keypad": "Keypad",
@@ -333,7 +357,36 @@
     "systemDefault": "System default",
     "sameAsSpeaker": "Same as speaker",
     "devicesSaved": "Audio devices saved",
-    "micPermission": "Microphone permission is needed to list devices"
+    "micPermission": "Microphone permission is needed to list devices",
+    "dndShort": "DND",
+    "callsAll": "All",
+    "callsInbound": "Inbound",
+    "callsOutbound": "Outbound",
+    "callsMissed": "Missed",
+    "callsPendingMissed": "Pending missed",
+    "callsHistory": "Call history",
+    "directoryTitle": "Extensions",
+    "greetingGenerating": "Generating the greeting audio. This can take up to 15 seconds.",
+    "greetingSaving": "Generating…",
+    "callStatus": {
+      "ANSWERED": "Answered",
+      "NOANSWER": "No answer",
+      "NO ANSWER": "No answer",
+      "BUSY": "Busy",
+      "FAILED": "Failed",
+      "CONGESTION": "Congestion",
+      "CANCEL": "Cancelled",
+      "CHANUNAVAIL": "Unavailable",
+      "pending": "Pending",
+      "returned": "Called back",
+      "ignored": "Ignored"
+    },
+    "presence": {
+      "online": "Online",
+      "offline": "Offline",
+      "busy": "Busy",
+      "dnd": "DND"
+    }
   },
   "langs": {
     "en": "English",
@@ -356,5 +409,33 @@
     "available": "MonoSIP {{version}} is available",
     "whatsNew": "What’s new",
     "dismiss": "Dismiss"
+  },
+  "prompts": {
+    "createAndSpeak": "Create + generate TTS",
+    "createWithUpload": "Create with audio file",
+    "deleteCacheTitle": "Delete cache entry?",
+    "deleteConfirm": "Delete “{{name}}”? The audio file will be removed. This cannot be undone.",
+    "deleteTitle": "Delete prompt?",
+    "deleted": "Prompt deleted",
+    "generate": "Generate TTS",
+    "language": "Language",
+    "name": "Name",
+    "nameRequired": "Name is required",
+    "contentRequired": "Enter the text to speak or choose an audio file",
+    "pause": "Pause",
+    "play": "Play",
+    "saved": "Prompt saved",
+    "synthesized": "TTS audio generated",
+    "ttsOffline": "offline",
+    "ttsPlaceholder": "Optional TTS text — or upload a WAV below",
+    "ttsReady": "ready (EN + TR)",
+    "typeCache": "Cache",
+    "typePrompt": "Prompt",
+    "uploadHint": "WAV recommended (mono, 8–22 kHz). Max 25 MB. Used directly in IVR.",
+    "uploadReplace": "Upload audio",
+    "uploadTitle": "Audio file upload",
+    "uploaded": "Audio uploaded",
+    "voice": "TTS model",
+    "chooseFile": "Choose file"
   }
 }

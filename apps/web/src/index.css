@@ -462,6 +462,39 @@ textarea.input {
 .table .col-num {
   text-align: right;
 }
+/* Phones: the row actions stay in view while the other columns scroll sideways.
+   The cell needs an opaque base, or the scrolled columns show through it. */
+@media (max-width: 767px) {
+  .table th.col-actions,
+  .table td.col-actions,
+  .table td:last-child:has(.btn-icon-row, .call-actions) {
+    position: sticky;
+    right: 0;
+    z-index: 1;
+    background: var(--color-panel-solid);
+    box-shadow: -1px 0 0 var(--gray-a4);
+  }
+  .table th.col-actions {
+    background: linear-gradient(var(--gray-a2), var(--gray-a2)), var(--color-panel-solid);
+  }
+  .table tbody tr:hover td.col-actions,
+  .table tbody tr:hover td:last-child:has(.btn-icon-row, .call-actions) {
+    background:
+      linear-gradient(
+        color-mix(in oklab, var(--foreground) 3%, transparent),
+        color-mix(in oklab, var(--foreground) 3%, transparent)
+      ),
+      var(--color-panel-solid);
+  }
+}
+
+/* White on the stock red is below 4.5:1; a deeper red keeps the label of a
+   destructive button readable in both themes. */
+.radix-themes .rt-Button.rt-variant-solid[data-accent-color="red"]:not(:disabled) {
+  --accent-9: #ce2c31;
+  --accent-10: #b8272c;
+  --accent-contrast: #ffffff;
+}
 
 /* Section cards: keep title padded even when body is flush (tables) */
 .settings-save {
@@ -1683,8 +1716,30 @@ a.brand-ver-update:active {
 .product-site:hover {
   color: var(--accent-bright);
 }
-[data-sonner-toaster][data-y-position="top"] {
-  top: 4.75rem !important;
+/* Toasts dock at the bottom right, clear of the buttons in the page and card
+   headers. The toaster is mounted as "top"; these rules mirror the library's own
+   bottom layout for it (html prefix: the library injects its styles after ours). */
+html [data-sonner-toaster][data-y-position="top"] {
+  top: auto !important;
+  bottom: max(1.25rem, env(safe-area-inset-bottom));
+}
+html [data-sonner-toast][data-y-position="top"] {
+  top: auto;
+  bottom: 0;
+  --y: translateY(100%);
+  --lift: -1;
+  --lift-amount: calc(-1 * var(--gap));
+}
+html [data-sonner-toast][data-y-position="top"][data-swiping="true"]::before {
+  top: 50%;
+  bottom: auto;
+  transform: scaleY(3) translateY(-50%);
+}
+@media (max-width: 767px) {
+  /* Phones: stay above the portal's bottom tab bar. */
+  html:has(.portal-tabs) [data-sonner-toaster][data-y-position="top"] {
+    bottom: calc(4.25rem + env(safe-area-inset-bottom));
+  }
 }
 .shell-tools {
   position: relative;
@@ -1891,6 +1946,17 @@ a.brand-ver-update:active {
   border-radius: 7px;
   color: var(--node-color);
   background: color-mix(in oklab, var(--node-color) 15%, transparent);
+}
+/* Node type caption. The pure node hue is too faint on the tinted node fill in
+   either theme, so it is pulled halfway to the text color (at least 5:1 for every
+   node type, also on the selected and simulated fills). */
+.flow-node-caption {
+  color: color-mix(in oklab, var(--node-color) 50%, var(--text));
+}
+/* Handles stay above the node's text rows: a label that overlaps a handle would
+   take the pointer and turn "start a connection" into "drag the node". */
+.flow-node .flow-node-handle {
+  z-index: 3;
 }
 .flow-node-exit {
   position: absolute;

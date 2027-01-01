@@ -3,7 +3,15 @@ import type { FastifyInstance } from "fastify";
 import { eq, inArray, sql } from "drizzle-orm";
 import { auth, buildApp, cleanupActors, closeDb, seedActors, type Fixtures } from "../test/helpers.js";
 import { db } from "../db/client.js";
-import { webWidgets, widgetDailyStats, widgetSessions } from "../db/schema.js";
+import {
+  extensions,
+  flows,
+  queues,
+  ringGroups,
+  webWidgets,
+  widgetDailyStats,
+  widgetSessions,
+} from "../db/schema.js";
 import { decrypt, encrypt } from "../lib/crypto.js";
 import { config } from "../config.js";
 import { listActiveWidgetSessions } from "../lib/widget-sessions.js";
@@ -280,6 +288,101 @@ describe("admin widget CRUD", () => {
       payload: { name: "Dup", number: w.number, destType: "queue" },
     });
     expect(res.statusCode).toBe(409);
+    expect(res.json()).toEqual({ error: "Widget number already in use by another widget" });
+  });
+
+  describe("a number that something else on the PBX already answers", () => {
+    const n = () => `7${String(Date.now()).slice(-7)}${numSeq++}`.slice(0, 16);
+    const takers: Array<[string, (number: string) => Promise<() => Promise<unknown>>]> = [
+      [
+        "an extension",
+        async (number) => {
+          const [r] = await db.insert(extensions).values({ number, name: "Taken", sipSecretEnc: "enc" }).returning();
+          return () => db.delete(extensions).where(eq(extensions.id, r.id));
+        },
+      ],
+      [
+        "a queue",
+        async (number) => {
+          const [r] = await db.insert(queues).values({ number, name: "Taken" }).returning();
+          return () => db.delete(queues).where(eq(queues.id, r.id));
+        },
+      ],
+      [
+        "a ring group",
+        async (number) => {
+          const [r] = await db.insert(ringGroups).values({ number, name: "Taken" }).returning();
+          return () => db.delete(ringGroups).where(eq(ringGroups.id, r.id));
+        },
+      ],
+      [
+        "a flow",
+        async (number) => {
+          const [r] = await db
+            .insert(flows)
+            .values({ name: `Taken ${number}`, extensionNumber: number, draftJson: { nodes: [], edges: [] } })
+            .returning();
+          return () => db.delete(flows).where(eq(flows.id, r.id));
+        },
+      ],
+    ];
+
+    it.each(takers)("is refused with 409 when it belongs to %s, on create and on change", async (owner, take) => {
+      const number = n();
+      const release = await take(number);
+      try {
+        const error = `Widget number already in use by ${owner}`;
+        const created = await app.inject({
+          method: "POST",
+          url: "/api/v1/admin/widgets",
+          headers: auth(fx.adminToken),
+          payload: { name: "Clash", number, destType: "queue" },
+        });
+        expect(created.statusCode).toBe(409);
+        expect(created.json()).toEqual({ error });
+        expect(await db.select().from(webWidgets).where(eq(webWidgets.number, number))).toHaveLength(0);
+
+        const w = await makeWidget();
+        const moved = await app.inject({
+          method: "PATCH",
+          url: `/api/v1/admin/widgets/${w.id}`,
+          headers: auth(fx.adminToken),
+          payload: { number },
+        });
+        expect(moved.statusCode).toBe(409);
+        expect(moved.json()).toEqual({ error });
+      } finally {
+        await release();
+      }
+    });
+  });
+
+  it("destType must be a destination kind the PBX knows, on create and on change", async () => {
+    for (const destType of ["nonsense", "", "Extension", "queue; drop"]) {
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/v1/admin/widgets",
+        headers: auth(fx.adminToken),
+        payload: { name: "Bad", number: uniqNumber(), destType },
+      });
+      expect(res.statusCode, destType).toBe(400);
+    }
+    const w = await makeWidget();
+    const patched = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/admin/widgets/${w.id}`,
+      headers: auth(fx.adminToken),
+      payload: { destType: "nonsense" },
+    });
+    expect(patched.statusCode).toBe(400);
+    const ok = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/admin/widgets/${w.id}`,
+      headers: auth(fx.adminToken),
+      payload: { destType: "ring_group" },
+    });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toMatchObject({ destType: "ring_group" });
   });
 
   it("PATCH updates only the given fields and keeps the origin allowlist", async () => {

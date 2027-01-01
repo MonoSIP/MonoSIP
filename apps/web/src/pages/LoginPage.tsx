@@ -10,6 +10,29 @@ import { AmbientBackground } from "../components/AmbientBackground";
 import { AppBrand, ProductSiteLink } from "../components/AppBrand";
 import { Button, Segmented, Surface, TextField } from "../components/ui";
 
+/**
+ * The server answers in English whatever the user's language is. Its known login
+ * answers, and the browser's own "no connection" texts, map to translated
+ * messages; anything else is shown as it came.
+ */
+const LOGIN_ERRORS: Array<[RegExp, string, string]> = [
+  [/^invalid credentials$/i, "auth.invalid", "Invalid credentials"],
+  [/^too many failed logins/i, "auth.tooManyAttempts", "Too many failed sign-in attempts. Try again later."],
+  [/login not allowed from this ip$/i, "auth.ipNotAllowed", "Sign-in is not allowed from this network address."],
+  [/^invalid totp code$/i, "auth.totpInvalid", "The authenticator code is wrong. Try the current code."],
+  [/^totp required$/i, "auth.totpRequired", "Enter authenticator code"],
+  [
+    /^(failed to fetch|load failed|networkerror when attempting to fetch resource\.?)$/i,
+    "auth.network",
+    "Could not reach the server. Check the connection and try again.",
+  ],
+];
+
+export function loginErrorText(message: string, t: (key: string, options: { defaultValue: string }) => string): string {
+  const known = LOGIN_ERRORS.find(([pattern]) => pattern.test(message.trim()));
+  return known ? t(known[1], { defaultValue: known[2] }) : message;
+}
+
 export function LoginPage() {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
@@ -40,9 +63,15 @@ export function LoginPage() {
           });
         } catch (err) {
           const e = err as Error & { needTotp?: boolean };
-          if (e.needTotp || (e.message || "").toLowerCase().includes("totp")) {
+          const said = e.message || "";
+          if (e.needTotp || said.toLowerCase().includes("totp")) {
             setNeedTotp(true);
-            toast.error(t("auth.totpRequired", { defaultValue: "Enter authenticator code" }));
+            // A wrong code is told apart from "a code is needed": the field is already on screen.
+            toast.error(
+              /invalid/i.test(said)
+                ? loginErrorText("Invalid TOTP code", t)
+                : t("auth.totpRequired", { defaultValue: "Enter authenticator code" }),
+            );
             return;
           }
           throw err;
@@ -54,7 +83,8 @@ export function LoginPage() {
       setActor(me.actor);
       navigate("/");
     } catch (err) {
-      toast.error((err as Error).message || t("auth.invalid"));
+      const message = (err as Error).message;
+      toast.error(message ? loginErrorText(message, t) : t("auth.invalid"));
     } finally {
       submitting.current = false;
       setLoading(false);

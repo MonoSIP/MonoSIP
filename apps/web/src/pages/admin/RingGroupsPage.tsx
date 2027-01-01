@@ -5,6 +5,7 @@ import { Hash, List, Pencil, Tag, Trash2, UsersRound } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../../lib/api";
 import { Button, Checkbox, IconBtn, Modal, PageHeader, SectionCard, SelectField, TextField, usePendingAction } from "../../components/ui";
+import { LoadError, useConfirmDelete } from "../../components/feedback";
 import { tr } from "../../i18n";
 
 type Ext = { id: string; number: string; name: string };
@@ -17,6 +18,18 @@ type Group = {
   memberIds: string[];
 };
 
+/** Stored ring strategies, in the words a user would use. */
+const STRATEGIES = [
+  { value: "ringall", label: "Ring all at once" },
+  { value: "linear", label: "Ring one by one, in order" },
+] as const;
+
+/** Readable name of a stored strategy; an unknown one is shown as stored. */
+function strategyLabel(strategy: string): string {
+  const known = STRATEGIES.find((s) => s.value === strategy);
+  return known ? tr(known.label) : strategy;
+}
+
 export function RingGroupsPage() {
   const { t } = useTranslation();
   const qc = useQueryClient();
@@ -27,6 +40,7 @@ export function RingGroupsPage() {
   const [memberIds, setMemberIds] = useState<string[]>([]);
   const [editId, setEditId] = useState<string | null>(null);
   const [formOpen, setFormOpen] = useState(false);
+  const { confirmDelete, dialog: deleteDialog } = useConfirmDelete();
 
   const list = useQuery({
     queryKey: ["ring-groups"],
@@ -43,7 +57,7 @@ export function RingGroupsPage() {
     onSuccess: () => {
       reset();
       void qc.invalidateQueries({ queryKey: ["ring-groups"] });
-      toast.success(tr("Created"));
+      toast.success(tr("Ring group created"));
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -54,7 +68,7 @@ export function RingGroupsPage() {
     onSuccess: () => {
       reset();
       void qc.invalidateQueries({ queryKey: ["ring-groups"] });
-      toast.success(tr("Saved"));
+      toast.success(tr("Ring group saved"));
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -105,6 +119,9 @@ export function RingGroupsPage() {
           </Button>
         }
       >
+        {list.isError ? (
+          <LoadError onRetry={() => void list.refetch()} />
+        ) : (
         <table className="table">
             <thead>
               <tr>
@@ -120,7 +137,7 @@ export function RingGroupsPage() {
                 <tr key={g.id}>
                   <td className="font-mono">{g.number}</td>
                   <td className="col-grow">{g.name}</td>
-                  <td>{g.strategy}</td>
+                  <td>{strategyLabel(g.strategy)}</td>
                   <td>{g.memberIds?.length ?? 0}</td>
                   <td className="col-actions">
                     <div className="btn-icon-row">
@@ -131,14 +148,18 @@ export function RingGroupsPage() {
                         danger
                         pending={actions.isPending(`delete:${g.id}`)}
                         onClick={() =>
-                          void actions.run(`delete:${g.id}`, async () => {
-                            try {
-                              await api.delete(`/api/v1/admin/ring-groups/${g.id}`);
+                          confirmDelete(tr("ring group {{v0}} — {{v1}}", { v0: g.number, v1: g.name }), () =>
+                            actions.run(`delete:${g.id}`, async () => {
+                              try {
+                                await api.delete(`/api/v1/admin/ring-groups/${g.id}`);
+                                toast.success(tr("Ring group deleted"));
+                              } catch (e) {
+                                toast.error((e as Error).message);
+                              }
+                              // Also after a refusal: the group may already be gone.
                               void qc.invalidateQueries({ queryKey: ["ring-groups"] });
-                            } catch (e) {
-                              toast.error(String(e));
-                            }
-                          })
+                            }),
+                          )
                         }
                       />
                     </div>
@@ -147,7 +168,9 @@ export function RingGroupsPage() {
               ))}
             </tbody>
           </table>
+        )}
       </SectionCard>
+      {deleteDialog}
       <Modal
         open={formOpen}
         onOpenChange={(next) => {
@@ -188,10 +211,7 @@ export function RingGroupsPage() {
               label={tr("Strategy")}
               value={strategy}
               onValueChange={setStrategy}
-              options={[
-                { value: "ringall", label: "ringall" },
-                { value: "linear", label: "linear" },
-              ]}
+              options={STRATEGIES.map((s) => ({ value: s.value, label: tr(s.label) }))}
             />
           </div>
           <div className="flex flex-wrap gap-2">

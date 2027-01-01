@@ -191,7 +191,9 @@ describe("MyRecordingsPage", () => {
     const dialog = await openPlayer(0);
     await act(async () => last().handlers.ready!());
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("Playback failed"));
-    expect(within(dialog).getByText("Error: NotAllowedError")).toBeInTheDocument();
+    // The browser's raw refusal text is not shown to the user.
+    expect(within(dialog).getByText("Playback failed")).toBeInTheDocument();
+    expect(within(dialog).queryByText(/NotAllowedError/)).not.toBeInTheDocument();
   });
 
   it("reports an audio load error", async () => {

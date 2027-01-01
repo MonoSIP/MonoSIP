@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { Link, useParams } from "react-router-dom";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { Link, UNSAFE_NavigationContext, useParams } from "react-router-dom";
 import {
   ReactFlow,
   Background,
@@ -9,6 +9,7 @@ import {
   useNodesState,
   MarkerType,
   type Connection,
+  type FinalConnectionState,
   type Node,
   type Edge,
 } from "@xyflow/react";
@@ -57,27 +58,73 @@ const palette = [
   "hangup",
 ] as const;
 
+/** Size assumed for a node the canvas has not measured yet, and for the one being added. */
+const NODE_W = 220;
+const NODE_H = 110;
+const NODE_GAP = 24;
+
+type NodeBox = { x: number; y: number; width?: number; height?: number };
+
 /**
- * Top-left of the canvas the user is looking at, in flow coordinates.
- * Stepping uses the whole node list so a second add does not land on the first,
- * while a node far across the map does not push the new one off the screen.
+ * A free spot for a new node, as close as possible to the top-left of the canvas
+ * the user is looking at, in flow coordinates. Candidates are tested against the
+ * real boxes of the existing nodes: a fixed step alone lands on tall nodes (a menu
+ * with many exits) and on the start node, whose toolbar and handles then cannot be
+ * reached until the new node is dragged away.
  */
 export function leftCornerFlowPosition(
   viewport: { x: number; y: number; zoom: number },
-  taken: Array<{ x: number; y: number }>,
+  taken: NodeBox[],
 ): { x: number; y: number } {
   const zoom = viewport.zoom > 0 ? viewport.zoom : 1;
-  const step = 136 / zoom;
-  const x = (32 - viewport.x) / zoom;
+  const x0 = (32 - viewport.x) / zoom;
   const y0 = (32 - viewport.y) / zoom;
-  for (let i = 0; i < 12; i++) {
-    const y = y0 + i * step;
-    const occupied = taken.some(
-      (p) => Math.abs(p.x - x) < step * 0.45 && Math.abs(p.y - y) < step * 0.45,
+  const isFree = (x: number, y: number) =>
+    !taken.some(
+      (b) =>
+        x < b.x + (b.width ?? NODE_W) + NODE_GAP &&
+        b.x < x + NODE_W + NODE_GAP &&
+        y < b.y + (b.height ?? NODE_H) + NODE_GAP &&
+        b.y < y + NODE_H + NODE_GAP,
     );
-    if (!occupied) return { x, y };
+  // Down the left edge first, then the next column: new nodes stay in view.
+  for (let col = 0; col < 8; col++) {
+    for (let row = 0; row < 6; row++) {
+      const x = x0 + col * (NODE_W + NODE_GAP);
+      const y = y0 + row * (NODE_H + NODE_GAP);
+      if (isFree(x, y)) return { x, y };
+    }
   }
-  return { x, y: y0 };
+  // A crowded canvas: below everything is always free.
+  return { x: x0, y: Math.max(...taken.map((b) => b.y + (b.height ?? NODE_H))) + NODE_GAP };
+}
+
+/** What a failed request says, without the "Error:" prefix `String(error)` adds. */
+function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+/** The draft exactly as it is sent to the server; also what "unsaved" is measured against. */
+function draftBody(nodes: Node<FlowNodeData>[], edges: Edge[]) {
+  return {
+    nodes: nodes.map((n) => {
+      const flowType = n.data.flowType || String(n.type);
+      const { label: _l, flowType: _f, ...rest } = n.data;
+      return {
+        id: n.id,
+        type: flowType,
+        position: n.position,
+        data: { ...rest, ...(n.data.label ? { label: n.data.label } : {}) },
+      };
+    }),
+    edges: edges.map((e) => ({
+      id: e.id,
+      source: e.source,
+      target: e.target,
+      sourceHandle: e.sourceHandle,
+      label: typeof e.label === "string" ? e.label : e.sourceHandle ?? undefined,
+    })),
+  };
 }
 
 function toRfNodes(raw: Array<Record<string, unknown>>): Node<FlowNodeData>[] {
@@ -132,7 +179,16 @@ export function FlowDesignerPage() {
   const [flowName, setFlowName] = useState("");
   const [extensionNumber, setExtensionNumber] = useState("");
   const [mobileView, setMobileView] = useState(false);
-  const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  /** Nodes waiting for the delete confirmation (toolbar button or Backspace/Delete key). */
+  const [pendingDeleteIds, setPendingDeleteIds] = useState<string[]>([]);
+  /** Name + extension and draft as last loaded or saved; anything else on screen is unsaved. */
+  const [savedMeta, setSavedMeta] = useState("");
+  const [savedBody, setSavedBody] = useState("");
+  /** The navigation the user asked for while changes were unsaved, held until they decide. */
+  const [pendingLeave, setPendingLeave] = useState<(() => void) | null>(null);
+  /** Set right before a reload the page asks for itself, which must not prompt. */
+  const reloadingRef = useRef(false);
+  const { navigator } = useContext(UNSAFE_NavigationContext);
   /**
    * Remounts the rollback picker after each choice. Its value "" is not an option,
    * so the select runs uncontrolled and would keep the last pick: choosing the same
@@ -185,16 +241,20 @@ export function FlowDesignerPage() {
         draftJson: { nodes: Array<Record<string, unknown>>; edges: Array<Record<string, unknown>> };
       }>(`/api/v1/admin/flows/${id}/draft`)
       .then((f) => {
+        const rfNodes = toRfNodes(f.draftJson.nodes ?? []);
+        const rfEdges = toRfEdges(f.draftJson.edges ?? []);
         setFlowName(f.name);
         setExtensionNumber(f.extensionNumber ?? "");
-        setNodes(toRfNodes(f.draftJson.nodes ?? []));
-        setEdges(toRfEdges(f.draftJson.edges ?? []));
+        setNodes(rfNodes);
+        setEdges(rfEdges);
+        setSavedMeta(JSON.stringify([f.name, f.extensionNumber ?? ""]));
+        setSavedBody(JSON.stringify(draftBody(rfNodes, rfEdges)));
         setLoaded(true);
       })
       .catch((e) => {
         // Without this the page would sit on "Loading…" forever after the toast.
-        setLoadError(e instanceof Error ? e.message : String(e));
-        toast.error(String(e));
+        setLoadError(errorText(e));
+        toast.error(errorText(e));
       });
     void api
       .get<Array<{ id: string; version: number; publishedAt: string }>>(`/api/v1/admin/flows/${id}/versions`)
@@ -272,6 +332,53 @@ export function FlowDesignerPage() {
     [setEdges],
   );
 
+  /**
+   * A connection released on a node's body, not exactly on its small input handle,
+   * still means "connect to this node". Without this the drop is lost whenever the
+   * handle itself is not what sits under the pointer.
+   */
+  const onConnectEnd = useCallback(
+    (event: MouseEvent | TouchEvent, state: FinalConnectionState) => {
+      const from = state.fromHandle;
+      // A valid drop already went through onConnect.
+      if (state.isValid || !from || from.type !== "source") return;
+      const point = "changedTouches" in event ? event.changedTouches[0] : event;
+      const under = document.elementFromPoint(point.clientX, point.clientY);
+      const targetId = under?.closest<HTMLElement>(".react-flow__node")?.dataset.id;
+      const target = nodes.find((n) => n.id === targetId);
+      // The start node has no input, and a node cannot lead to itself.
+      if (!target || target.id === from.nodeId || target.data.flowType === "start") return;
+      onConnect({ source: from.nodeId, sourceHandle: from.id ?? null, target: target.id, targetHandle: null });
+    },
+    [nodes, onConnect],
+  );
+
+  const metaSignature = JSON.stringify([flowName, extensionNumber]);
+  const bodySignature = useMemo(() => JSON.stringify(draftBody(nodes, edges)), [nodes, edges]);
+  const dirty = loaded && (metaSignature !== savedMeta || bodySignature !== savedBody);
+
+  // Unsaved work must not vanish on a stray click: ask before the tab closes or
+  // reloads, and before a link inside the app takes the user away.
+  useEffect(() => {
+    if (!dirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (reloadingRef.current) return;
+      e.preventDefault();
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    // The app's router is not a data router, so it has no blocker API. Links and
+    // navigate() all end in `navigator.push`; holding that one call is enough.
+    // Redirects (`replace`, e.g. to the login page) stay untouched.
+    const push = navigator.push;
+    navigator.push = (...args: Parameters<typeof push>) => {
+      setPendingLeave(() => () => push.apply(navigator, args));
+    };
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      navigator.push = push;
+    };
+  }, [dirty, navigator]);
+
   const openSettings = useCallback((nodeId: string) => {
     setEditingId(nodeId);
   }, []);
@@ -283,31 +390,21 @@ export function FlowDesignerPage() {
       toast.error(tr("Extension must be 2–8 digits"));
       return false;
     }
+    if (!flowName.trim()) {
+      toast.error(tr("Enter a name for the flow"));
+      return false;
+    }
     await api.patch(`/api/v1/admin/flows/${id}`, {
-      name: flowName || undefined,
+      name: flowName,
       extensionNumber: num || null,
     });
     await api.put(`/api/v1/admin/flows/${id}/draft`, {
-      nodes: nodes.map((n) => {
-        const flowType = n.data.flowType || String(n.type);
-        const { label: _l, flowType: _f, ...rest } = n.data;
-        return {
-          id: n.id,
-          type: flowType,
-          position: n.position,
-          data: { ...rest, ...(n.data.label ? { label: n.data.label } : {}) },
-        };
-      }),
-      edges: edges.map((e) => ({
-        id: e.id,
-        source: e.source,
-        target: e.target,
-        sourceHandle: e.sourceHandle,
-        label: typeof e.label === "string" ? e.label : e.sourceHandle ?? undefined,
-      })),
+      ...draftBody(nodes, edges),
       variables: ["caller", "did", "time"],
     });
-    toast.success(num ? `Saved — dial ${num} from softphone` : "Saved");
+    setSavedMeta(metaSignature);
+    setSavedBody(bodySignature);
+    toast.success(num ? tr("Saved — dial {{v0}} from softphone", { v0: num }) : tr("Saved"));
     return true;
   }
 
@@ -320,6 +417,12 @@ export function FlowDesignerPage() {
   async function publish() {
     // Publishing after a refused save would ship the previous draft.
     if (!(await save())) return;
+    // A refused publish answers without a readable reason; the validator names each problem.
+    const check = await api.post<{ ok: boolean; errors: string[] }>(`/api/v1/admin/flows/${id}/validate`);
+    if (!check.ok) {
+      toast.error(check.errors.join("; "));
+      return;
+    }
     const r = await api.post<{ version: number }>(`/api/v1/admin/flows/${id}/publish`);
     toast.success(tr("Published v{{v0}}", { v0: r.version }));
     const vers = await api.get<Array<{ id: string; version: number; publishedAt: string }>>(
@@ -334,8 +437,11 @@ export function FlowDesignerPage() {
     const f = await api.get<{
       draftJson: { nodes: Array<Record<string, unknown>>; edges: Array<Record<string, unknown>> };
     }>(`/api/v1/admin/flows/${id}/draft`);
-    setNodes(toRfNodes(f.draftJson.nodes ?? []));
-    setEdges(toRfEdges(f.draftJson.edges ?? []));
+    const rfNodes = toRfNodes(f.draftJson.nodes ?? []);
+    const rfEdges = toRfEdges(f.draftJson.edges ?? []);
+    setNodes(rfNodes);
+    setEdges(rfEdges);
+    setSavedBody(JSON.stringify(draftBody(rfNodes, rfEdges)));
   }
 
   async function simulate() {
@@ -370,7 +476,7 @@ export function FlowDesignerPage() {
     setNodes((ns) => {
       const position = leftCornerFlowPosition(
         flowRef.current?.getViewport() ?? { x: 0, y: 0, zoom: 1 },
-        ns.map((n) => n.position),
+        ns.map((n) => ({ ...n.position, width: n.measured?.width, height: n.measured?.height })),
       );
       return [
         ...ns.map((n) => ({ ...n, selected: false })),
@@ -428,33 +534,35 @@ export function FlowDesignerPage() {
   const requestDeleteNode = useCallback((nodeId: string) => {
     const n = nodes.find((x) => x.id === nodeId);
     if (!n || n.data.flowType === "start") return;
-    setPendingDeleteId(nodeId);
+    setPendingDeleteIds([nodeId]);
   }, [nodes]);
 
-  /** Only reachable from the open confirm modal, so `pendingDeleteId` is set. */
-  function confirmDeleteNode(idToRemove: string) {
-    setPendingDeleteId(null);
-    setNodes((ns) => ns.filter((n) => n.id !== idToRemove));
-    setEdges((es) => es.filter((e) => e.source !== idToRemove && e.target !== idToRemove));
-    if (editingId === idToRemove) {
+  /** Only reachable from the open confirm modal, so `pendingDeleteIds` is not empty. */
+  function confirmDeleteNodes(idsToRemove: string[]) {
+    const gone = new Set(idsToRemove);
+    setPendingDeleteIds([]);
+    setNodes((ns) => ns.filter((n) => !gone.has(n.id)));
+    setEdges((es) => es.filter((e) => !gone.has(e.source) && !gone.has(e.target)));
+    if (editingId && gone.has(editingId)) {
       setEditingId(null);
     }
     toast.success(tr("Node deleted"));
   }
 
+  const deletePending = pendingDeleteIds.length > 0;
   useEffect(() => {
-    if (!editingId && !pendingDeleteId) return;
+    if (!editingId && !deletePending) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
-      if (pendingDeleteId) {
-        setPendingDeleteId(null);
+      if (deletePending) {
+        setPendingDeleteIds([]);
         return;
       }
       setEditingId(null);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [editingId, pendingDeleteId]);
+  }, [editingId, deletePending]);
 
   if (loadError) {
     return (
@@ -500,14 +608,14 @@ export function FlowDesignerPage() {
         <Button
           type="button"
           pending={flowBusy}
-          onClick={() => void server.run("flow", () => save().catch((e) => toast.error(String(e))))}
+          onClick={() => void server.run("flow", () => save().catch((e) => toast.error(errorText(e))))}
         >
           {t("common.save")}
         </Button>
         <Button
           type="button"
           pending={flowBusy}
-          onClick={() => void server.run("flow", () => validate().catch((e) => toast.error(String(e))))}
+          onClick={() => void server.run("flow", () => validate().catch((e) => toast.error(errorText(e))))}
         >
           {t("flows.validate")}
         </Button>
@@ -515,7 +623,7 @@ export function FlowDesignerPage() {
           variant="solid"
           type="button"
           pending={flowBusy}
-          onClick={() => void server.run("flow", () => publish().catch((e) => toast.error(String(e))))}
+          onClick={() => void server.run("flow", () => publish().catch((e) => toast.error(errorText(e))))}
         >
           {t("flows.publish")}
         </Button>
@@ -524,7 +632,7 @@ export function FlowDesignerPage() {
         <Button
           type="button"
           pending={flowBusy}
-          onClick={() => void server.run("flow", () => simulate().catch((e) => toast.error(String(e))))}
+          onClick={() => void server.run("flow", () => simulate().catch((e) => toast.error(errorText(e))))}
         >
           {t("flows.simulate")}
         </Button>
@@ -546,7 +654,7 @@ export function FlowDesignerPage() {
                 URL.revokeObjectURL(a.href);
                 toast.success(tr("Exported"));
               } catch (e) {
-                toast.error(String(e));
+                toast.error(errorText(e));
               }
             })
           }
@@ -569,16 +677,24 @@ export function FlowDesignerPage() {
                 file
                   .text()
                   .then(async (text) => {
-                    const parsed = JSON.parse(text) as {
-                      draftJson?: unknown;
-                      name?: string;
-                    };
+                    let parsed: { draftJson?: unknown; name?: string } | null = null;
+                    try {
+                      parsed = JSON.parse(text) as { draftJson?: unknown; name?: string } | null;
+                    } catch {
+                      // Not JSON at all: handled below, the parser's own wording helps nobody.
+                    }
+                    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+                      toast.error(tr("This is not a MonoSIP flow file"));
+                      return;
+                    }
                     const draftJson = parsed.draftJson ?? parsed;
                     await api.post(`/api/v1/admin/flows/${id}/import`, {
                       draftJson,
                       name: parsed.name,
                     });
                     toast.success(tr("Imported — reload draft"));
+                    // The import replaced the draft on purpose: no "unsaved changes" prompt.
+                    reloadingRef.current = true;
                     window.location.reload();
                   })
                   .catch((err) => toast.error((err as Error).message)),
@@ -652,6 +768,14 @@ export function FlowDesignerPage() {
               onNodesChange={mobileView ? undefined : onNodesChange}
               onEdgesChange={mobileView ? undefined : onEdgesChange}
               onConnect={mobileView ? undefined : onConnect}
+              onConnectEnd={mobileView ? undefined : onConnectEnd}
+              connectionRadius={30}
+              // The keyboard must not delete what the trash button asks about first.
+              onBeforeDelete={async ({ nodes: doomed }) => {
+                if (doomed.length === 0) return true;
+                setPendingDeleteIds(doomed.map((n) => n.id));
+                return false;
+              }}
               nodesDraggable={!mobileView}
               nodesConnectable={!mobileView}
               elementsSelectable
@@ -702,7 +826,7 @@ export function FlowDesignerPage() {
               className="w-full text-sm"
               type="button"
               pending={flowBusy}
-              onClick={() => void server.run("flow", () => simulate().catch((e) => toast.error(String(e))))}
+              onClick={() => void server.run("flow", () => simulate().catch((e) => toast.error(errorText(e))))}
             >
               {tr("Run simulation")}
             </Button>
@@ -781,26 +905,61 @@ export function FlowDesignerPage() {
         </Modal>
       ) : null}
 
-      {pendingDeleteId ? (
+      {deletePending ? (
         <Modal
           open
           onOpenChange={(open) => {
-            if (!open) setPendingDeleteId(null);
+            if (!open) setPendingDeleteIds([]);
           }}
           className="max-w-sm"
           title={t("common.delete")}
           description={(() => {
-            const n = nodes.find((x) => x.id === pendingDeleteId);
-            const label = n?.data.label || n?.data.flowType || pendingDeleteId;
-            return `Delete “${label}” from the IVR map? Connected links will be removed.`;
+            if (pendingDeleteIds.length > 1) {
+              return tr("Delete {{v0}} nodes from the IVR map? Connected links will be removed.", {
+                v0: pendingDeleteIds.length,
+              });
+            }
+            const n = nodes.find((x) => x.id === pendingDeleteIds[0]);
+            const label = n?.data.label || n?.data.flowType || pendingDeleteIds[0];
+            return tr("Delete “{{v0}}” from the IVR map? Connected links will be removed.", { v0: label });
           })()}
           footer={
             <>
-              <Button type="button" onClick={() => setPendingDeleteId(null)}>
+              <Button type="button" onClick={() => setPendingDeleteIds([])}>
                 {t("common.cancel")}
               </Button>
-              <Button variant="solid" color="red" type="button" onClick={() => confirmDeleteNode(pendingDeleteId)}>
+              <Button variant="solid" color="red" type="button" onClick={() => confirmDeleteNodes(pendingDeleteIds)}>
                 {t("common.delete")}
+              </Button>
+            </>
+          }
+        />
+      ) : null}
+
+      {pendingLeave ? (
+        <Modal
+          open
+          onOpenChange={(open) => {
+            if (!open) setPendingLeave(null);
+          }}
+          className="max-w-sm"
+          title={tr("Unsaved changes")}
+          description={tr("This flow has changes that are not saved. Leave without saving?")}
+          footer={
+            <>
+              <Button type="button" onClick={() => setPendingLeave(null)}>
+                {tr("Stay")}
+              </Button>
+              <Button
+                variant="solid"
+                color="red"
+                type="button"
+                onClick={() => {
+                  setPendingLeave(null);
+                  pendingLeave();
+                }}
+              >
+                {tr("Leave without saving")}
               </Button>
             </>
           }

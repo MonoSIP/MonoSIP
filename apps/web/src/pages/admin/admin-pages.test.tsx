@@ -128,10 +128,10 @@ describe("QueuesPage", () => {
     ).toBeInTheDocument();
     const row = (await screen.findByText("Sales")).closest("tr") as HTMLElement;
     expect(within(row).getByText("800")).toBeInTheDocument();
-    expect(within(row).getByText("rrmemory")).toBeInTheDocument();
+    expect(within(row).getByText("Round robin")).toBeInTheDocument();
     // Members are labelled by extension number plus penalty.
     expect(within(row).getByText("201 p1")).toBeInTheDocument();
-    expect(within(row).getByText("on")).toBeInTheDocument();
+    expect(within(row).getByText("On")).toBeInTheDocument();
   });
 
   it("posts a new queue from the form and confirms it", async () => {
@@ -194,6 +194,7 @@ describe("QueuesPage", () => {
 
     const row = (await screen.findByText("Sales")).closest("tr") as HTMLElement;
     await userEvent.click(within(row).getByRole("button", { name: "common.delete" }));
+    await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Delete" }));
 
     await waitFor(() => expect(apiDelete).toHaveBeenCalledWith("/api/v1/admin/queues/q1"));
   });
@@ -241,7 +242,7 @@ describe("SchedulesPage", () => {
     expect(payload.ranges).toHaveLength(3);
   });
 
-  it("falls back to a default name when none is typed", async () => {
+  it("does not invent a name when none is typed", async () => {
     seedSchedules();
     apiPost.mockResolvedValue({ id: "s2" });
     renderPage(<SchedulesPage />);
@@ -251,10 +252,8 @@ describe("SchedulesPage", () => {
     const dialog = await screen.findByRole("dialog");
     await userEvent.click(within(dialog).getByRole("button", { name: "common.create" }));
 
-    await waitFor(() => expect(apiPost).toHaveBeenCalled());
-    expect((apiPost.mock.calls[0]![1] as Record<string, unknown>).name).toBe(
-      "Business hours",
-    );
+    expect(within(dialog).getByRole("button", { name: "common.create" })).toBeInTheDocument();
+    expect(apiPost).not.toHaveBeenCalled();
   });
 });
 
@@ -462,6 +461,7 @@ describe("TrunksPage", () => {
 
     const row = (await screen.findByText("main")).closest("tr") as HTMLElement;
     await userEvent.click(within(row).getByRole("button", { name: "common.delete" }));
+    await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Delete" }));
 
     await waitFor(() => expect(apiDelete).toHaveBeenCalledWith("/api/v1/admin/trunks/t1"));
   });
@@ -494,6 +494,8 @@ describe("DevicesPage", () => {
     const row = (await screen.findByText("AA:BB:CC:DD:EE:FF")).closest("tr") as HTMLElement;
     // The delete affordance is an unlabelled danger icon.
     await userEvent.click(within(row).getByRole("button", { name: "Delete" }));
+    expect(apiDelete).not.toHaveBeenCalled();
+    await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Delete" }));
 
     await waitFor(() => expect(apiDelete).toHaveBeenCalledWith("/api/v1/admin/devices/d1"));
   });
@@ -516,6 +518,8 @@ describe("IntegrationsPage", () => {
     await screen.findByText("https://x.test/hook");
     await userEvent.click(screen.getAllByRole("button", { name: "common.create" })[0]!);
     const dialog = await screen.findByRole("dialog");
+    // The form opens empty; the address has to be typed.
+    fireEvent.change(within(dialog).getByLabelText("Webhook URL"), { target: { value: "https://y.test/hook" } });
     await userEvent.click(within(dialog).getByRole("button", { name: "common.create" }));
 
     await waitFor(() => expect(apiPost).toHaveBeenCalled());
@@ -528,6 +532,7 @@ describe("IntegrationsPage", () => {
 
     const row = (await screen.findByText("https://x.test/hook")).closest("tr") as HTMLElement;
     await userEvent.click(within(row).getByRole("button", { name: "common.delete" }));
+    await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Delete" }));
 
     await waitFor(() => expect(apiDelete).toHaveBeenCalledWith("/api/v1/admin/webhooks/w1"));
   });
@@ -538,6 +543,7 @@ describe("IntegrationsPage", () => {
 
     const row = (await screen.findByText("ci")).closest("tr") as HTMLElement;
     await userEvent.click(within(row).getByRole("button", { name: "Revoke" }));
+    await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Delete" }));
 
     await waitFor(() => expect(apiDelete).toHaveBeenCalledWith("/api/v1/admin/api-keys/k1"));
   });
@@ -573,6 +579,8 @@ describe("RingGroupsPage", () => {
 
     const row = (await screen.findByText("Sales ring")).closest("tr") as HTMLElement;
     await userEvent.click(within(row).getByRole("button", { name: "common.delete" }));
+    expect(apiDelete).not.toHaveBeenCalled();
+    await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Delete" }));
 
     await waitFor(() => expect(apiDelete).toHaveBeenCalledWith("/api/v1/admin/ring-groups/g1"));
   });
@@ -597,6 +605,9 @@ describe("RoutesPage", () => {
     );
     await userEvent.click(screen.getAllByRole("button", { name: "common.create" })[0]!);
     const dialog = await screen.findByRole("dialog");
+    // A route needs a target for its destination type before it is sent.
+    await userEvent.click(within(dialog).getByRole("combobox", { name: "Type" }));
+    await userEvent.click(await screen.findByRole("option", { name: "Hangup" }));
     await userEvent.click(within(dialog).getByRole("button", { name: "common.create" }));
 
     await waitFor(() => expect(apiPost).toHaveBeenCalled());
@@ -674,10 +685,8 @@ describe("PromptsPage audio upload", () => {
 
     await userEvent.click(await screen.findByRole("button", { name: "common.create" }));
     const dialog = await screen.findByRole("dialog");
-    // The visible picker is the one without the "hidden" class.
-    const input = dialog.querySelector(
-      'input[type="file"]:not(.hidden)',
-    ) as HTMLInputElement;
+    // The create form's picker sits behind its own translated button.
+    const input = within(dialog).getByLabelText("prompts.uploadTitle") as HTMLInputElement;
     await userEvent.upload(input, wavFile());
 
     // The filename minus extension becomes the prompt name.
@@ -706,14 +715,15 @@ describe("PromptsPage audio upload", () => {
     const dialog = await screen.findByRole("dialog");
     // Required empty inputs block a click-submit, same as the Trunks form.
     await userEvent.type(within(dialog).getByPlaceholderText("prompts.name"), "Test prompt");
+    await userEvent.type(within(dialog).getByLabelText("TTS text"), "Welcome");
     const form = dialog.querySelector("form") as HTMLFormElement;
     fireEvent.submit(form);
 
     await waitFor(() => expect(apiPost).toHaveBeenCalled());
     const [path, payload] = apiPost.mock.calls[0] as [string, Record<string, unknown>];
     expect(path).toBe("/api/v1/admin/prompts");
-    // No TTS text and no file: nothing to synthesize.
-    expect(payload).toMatchObject({ synthesize: false });
+    // Text without a file: the server speaks it.
+    expect(payload).toMatchObject({ name: "Test prompt", ttsText: "Welcome", synthesize: true });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
@@ -843,6 +853,9 @@ describe("MohPage file management", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
     const row = (await screen.findByText("tone.wav")).closest("tr") as HTMLElement;
     await userEvent.click(within(row).getByRole("button", { name: "Delete" }));
+    // A file is only removed after the confirmation.
+    expect(apiDelete).not.toHaveBeenCalled();
+    await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Delete" }));
 
     await waitFor(() =>
       expect(apiDelete).toHaveBeenCalledWith("/api/v1/admin/moh/mc1/files/tone.wav"),
@@ -1223,7 +1236,8 @@ describe("LoginPage", () => {
 
     await userEvent.click(await screen.findByRole("button", { name: "auth.signIn" }));
 
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Invalid credentials"));
+    // The server's English answer is shown through its translation key.
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("auth.invalid"));
     expect(navigate).not.toHaveBeenCalled();
   });
 });

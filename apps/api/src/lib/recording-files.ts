@@ -202,8 +202,20 @@ function wavFormatTag(buf: Buffer): number | null {
   return null;
 }
 
-function transcodeToPcmWav(source: string | Buffer): Promise<Buffer> {
+/** Telephone audio converts in milliseconds; past this ffmpeg is stuck, not busy. */
+const TRANSCODE_TIMEOUT_MS = 15_000;
+
+/**
+ * The ffmpeg child never outlives its caller: it is killed when it runs past
+ * the timeout, when `signal` aborts (the client went away) and when one of its
+ * pipes fails. A child left running spun at full CPU for minutes.
+ */
+function transcodeToPcmWav(source: string | Buffer, signal?: AbortSignal): Promise<Buffer> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error("transcode aborted"));
+      return;
+    }
     const fromBuffer = Buffer.isBuffer(source);
     const args = [
       "-hide_banner",
@@ -237,10 +249,31 @@ function transcodeToPcmWav(source: string | Buffer): Promise<Buffer> {
     }
     const chunks: Buffer[] = [];
     const err: Buffer[] = [];
+    let settled = false;
+    const settle = () => {
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const stop = (why: Error) => {
+      if (settled) return;
+      settle();
+      child.kill("SIGKILL");
+      reject(why);
+    };
+    const onAbort = () => stop(new Error("transcode aborted"));
+    const timer = setTimeout(
+      () => stop(new Error(`ffmpeg timed out after ${TRANSCODE_TIMEOUT_MS} ms`)),
+      TRANSCODE_TIMEOUT_MS,
+    );
+    signal?.addEventListener("abort", onAbort, { once: true });
     child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
     child.stderr.on("data", (chunk: Buffer) => err.push(chunk));
-    child.on("error", reject);
+    child.stdout.on("error", stop);
+    child.on("error", stop);
     child.on("close", (code) => {
+      if (settled) return;
+      settle();
       if (code === 0 && chunks.length) resolve(Buffer.concat(chunks));
       else reject(new Error(Buffer.concat(err).toString("utf8") || `ffmpeg exit ${code}`));
     });
@@ -252,15 +285,15 @@ function transcodeToPcmWav(source: string | Buffer): Promise<Buffer> {
  * zero data-chunk size, or GSM inside a wav container. Either one decodes as
  * silence in the browser, so the file is rewritten to 8 kHz PCM first.
  */
-export async function browserWavBytes(filePath: string): Promise<Buffer> {
+export async function browserWavBytes(filePath: string, signal?: AbortSignal): Promise<Buffer> {
   const raw = readFileSync(filePath);
   repairWavHeader(raw);
   try {
-    const wav = await transcodeToPcmWav(raw);
+    const wav = await transcodeToPcmWav(raw, signal);
     if (wav.length >= 128 && wavFormatTag(wav) === 1) return wav;
   } catch {
     try {
-      const wav = await transcodeToPcmWav(filePath);
+      const wav = await transcodeToPcmWav(filePath, signal);
       if (wav.length >= 128 && wavFormatTag(wav) === 1) return wav;
     } catch {
       /* repaired original */

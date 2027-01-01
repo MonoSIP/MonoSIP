@@ -10,14 +10,22 @@ import {
   cdr,
   extensionForwarding,
   extensions,
+  flows,
   missedCalls,
+  queues,
   recordingAccessLog,
   recordings,
+  ringGroups,
+  schedules,
+  sessions,
   voicemails,
 } from "../db/schema.js";
 import { decrypt, encrypt, scryptVerify } from "../lib/crypto.js";
 import { config } from "../config.js";
 import { ari } from "../asterisk/ari.js";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import * as wsModule from "./ws.js";
 
 // Asterisk/TTS are external processes; their entry points are the boundary.
 vi.mock("../asterisk/config-writer.js", () => ({
@@ -54,6 +62,13 @@ let app: FastifyInstance;
 let fx: Fixtures;
 let other: Fixtures;
 let myNumber: string;
+let otherNumber: string;
+
+/** Real socket for the tests that need a client able to hang up mid-request. */
+async function listening(): Promise<number> {
+  if (!app.server.listening) await app.listen({ port: 0, host: "127.0.0.1" });
+  return (app.server.address() as AddressInfo).port;
+}
 let dir: string;
 let seq = 0;
 const tag = () => `${Date.now().toString(36)}${seq++}`;
@@ -114,6 +129,7 @@ beforeEach(async () => {
   other = await seedActors();
   const [row] = await db.select().from(extensions).where(eq(extensions.id, fx.extensionId));
   myNumber = row.number;
+  otherNumber = (await db.select().from(extensions).where(eq(extensions.id, other.extensionId)))[0].number;
   vi.mocked(tryReloadAsterisk).mockClear();
 });
 
@@ -261,6 +277,35 @@ describe("recordings", () => {
     expect(rows.map((r) => r.id)).not.toContain(notMine.id);
   });
 
+  it("never tells the portal where the file lives on the server", async () => {
+    await setExt({ recordingListenAllowed: true });
+    const call = await addCdr({ caller: myNumber, callee: "777" });
+    const rec = await addRecording(call.callId, { duration: 12 });
+    const res = await me("GET", "/api/v1/me/recordings");
+    expect(res.json()).toHaveLength(1);
+    expect(res.json()[0]).not.toHaveProperty("filePath");
+    expect(res.body).not.toContain(rec.filePath);
+    expect(res.json()[0]).toMatchObject({ id: rec.id, callId: call.callId, duration: 12 });
+  });
+
+  it("serves the byte range a player asks for, and 416 for one past the end", async () => {
+    await setExt({ recordingListenAllowed: true });
+    const call = await addCdr({ callee: myNumber });
+    const file = path.join(dir, `ranged-${tag()}.wav`);
+    const bytes = Buffer.from(Array.from({ length: 512 }, (_, i) => i % 256));
+    writeFileSync(file, bytes);
+    const rec = await addRecording(call.callId, { file });
+    const part = await me("GET", `/api/v1/me/recordings/${rec.id}/stream`, undefined, { range: "bytes=100-199" });
+    expect(part.statusCode).toBe(206);
+    expect(part.headers["content-range"]).toBe("bytes 100-199/512");
+    expect(part.headers["content-length"]).toBe("100");
+    expect(part.headers["content-type"]).toContain("audio/");
+    expect(part.rawPayload.equals(bytes.subarray(100, 200))).toBe(true);
+    const past = await me("GET", `/api/v1/me/recordings/${rec.id}/stream`, undefined, { range: "bytes=600-" });
+    expect(past.statusCode).toBe(416);
+    expect(past.headers["content-range"]).toBe("bytes */512");
+  });
+
   it("still lists an older own recording behind 200 newer PBX-wide recordings", async () => {
     await setExt({ recordingListenAllowed: true });
     const call = await addCdr({ extensionNumber: myNumber });
@@ -334,6 +379,8 @@ describe("voicemail", () => {
     const ids = (res.json() as Array<{ id: string }>).map((r) => r.id);
     expect(ids).toEqual([vm.id]);
     expect(ids).not.toContain(theirs.id);
+    expect(res.json()[0]).not.toHaveProperty("filePath");
+    expect(res.json()[0]).toMatchObject({ caller: "555", read: false });
     expect(importMailboxFiles).toHaveBeenCalledWith(fx.extensionId, myNumber);
 
     vi.mocked(importMailboxFiles).mockRejectedValueOnce(new Error("disk"));
@@ -344,7 +391,11 @@ describe("voicemail", () => {
     const vm = await addVoicemail(fx.extensionId, 300);
     const theirs = await addVoicemail(other.extensionId, 300);
     expect((await me("PATCH", `/api/v1/me/voicemails/${vm.id}`, { read: true })).json()).toEqual({ ok: true });
-    await me("PATCH", `/api/v1/me/voicemails/${theirs.id}`, { read: true });
+    const foreign = await me("PATCH", `/api/v1/me/voicemails/${theirs.id}`, { read: true });
+    expect(foreign.statusCode).toBe(404);
+    expect(
+      (await me("PATCH", "/api/v1/me/voicemails/00000000-0000-4000-8000-000000000000", { read: true })).statusCode,
+    ).toBe(404);
     const [a] = await db.select().from(voicemails).where(eq(voicemails.id, vm.id));
     const [b] = await db.select().from(voicemails).where(eq(voicemails.id, theirs.id));
     expect(a.read).toBe(true);
@@ -360,7 +411,49 @@ describe("voicemail", () => {
     expect(res.headers["content-type"]).toBe("audio/wav");
     expect(res.headers["content-length"]).toBe("256");
     expect(res.headers["cache-control"]).toBe("private, max-age=60");
-    expect(browserWavBytes).toHaveBeenCalledWith(vm.filePath);
+    expect(res.headers["accept-ranges"]).toBe("bytes");
+    expect(browserWavBytes).toHaveBeenCalledWith(vm.filePath, expect.any(AbortSignal));
+  });
+
+  it("serves the byte range a player asks for, and 416 for one past the end", async () => {
+    const vm = await addVoicemail(fx.extensionId, 300);
+    const bytes = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
+    vi.mocked(browserWavBytes).mockResolvedValue(bytes);
+    const part = await me("GET", `/api/v1/me/voicemails/${vm.id}/stream`, undefined, { range: "bytes=10-19" });
+    expect(part.statusCode).toBe(206);
+    expect(part.headers["content-range"]).toBe("bytes 10-19/256");
+    expect(part.headers["content-type"]).toBe("audio/wav");
+    expect(part.rawPayload.equals(bytes.subarray(10, 20))).toBe(true);
+    const past = await me("GET", `/api/v1/me/voicemails/${vm.id}/stream`, undefined, { range: "bytes=256-" });
+    expect(past.statusCode).toBe(416);
+    vi.mocked(browserWavBytes).mockImplementation(async () => Buffer.alloc(256, 1));
+  });
+
+  it("stops the conversion when the listener disconnects before it is done", async () => {
+    const vm = await addVoicemail(fx.extensionId, 300);
+    let signal: AbortSignal | undefined;
+    vi.mocked(browserWavBytes).mockImplementationOnce(
+      (_file, s) =>
+        new Promise<Buffer>((resolve) => {
+          signal = s;
+          s!.addEventListener("abort", () => resolve(Buffer.alloc(256, 1)));
+        }),
+    );
+    const port = await listening();
+    await new Promise<void>((resolve) => {
+      const req = http.get(
+        { port, path: `/api/v1/me/voicemails/${vm.id}/stream`, headers: auth(fx.extensionToken) },
+        () => undefined,
+      );
+      req.on("error", () => resolve());
+      // Hang up once the server is busy converting.
+      const poll = setInterval(() => {
+        if (!signal) return;
+        clearInterval(poll);
+        req.destroy();
+      }, 5);
+    });
+    await vi.waitFor(() => expect(signal?.aborted).toBe(true));
   });
 
   it("stream guards: foreign, missing file, tiny file, empty transcode, malformed id", async () => {
@@ -397,7 +490,7 @@ describe("voicemail", () => {
 describe("forwarding", () => {
   it("PUT replaces the rule set and reloads; GET returns it", async () => {
     const rules = [
-      { condition: "noanswer", ringSeconds: 15, destType: "extension", destId: "201" },
+      { condition: "noanswer", ringSeconds: 15, destType: "extension", destId: otherNumber },
       { condition: "busy", destType: "voicemail", destId: null },
     ];
     const put = await me("PUT", "/api/v1/me/forwarding", rules);
@@ -407,7 +500,7 @@ describe("forwarding", () => {
     expect(got.map((r) => [r.condition, r.ringSeconds, r.destType, r.destId]).sort()).toEqual(
       [
         ["busy", 20, "voicemail", null],
-        ["noanswer", 15, "extension", "201"],
+        ["noanswer", 15, "extension", otherNumber],
       ].sort(),
     );
     // Empty list clears all rules.
@@ -426,6 +519,103 @@ describe("forwarding", () => {
     await setExt({ mobileForwardAllowed: true });
     expect((await me("PUT", "/api/v1/me/forwarding", ext)).statusCode).toBe(200);
     expect((await me("PUT", "/api/v1/me/forwarding", [{ condition: "never" }])).statusCode).toBe(400);
+  });
+
+  const put = (rules: unknown[]) => me("PUT", "/api/v1/me/forwarding", rules);
+  const stored = () =>
+    db.select().from(extensionForwarding).where(eq(extensionForwarding.extensionId, fx.extensionId));
+
+  it("400 for a target extension that does not exist, keeping the saved rules", async () => {
+    await put([{ condition: "busy", destType: "voicemail", destId: null }]);
+    for (const destId of ["999999", null, "", "00000000-0000-4000-8000-000000000000"]) {
+      const res = await put([{ condition: "noanswer", destType: "extension", destId }]);
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toEqual({ error: "Forward target extension does not exist" });
+    }
+    expect((await stored()).map((r) => r.condition)).toEqual(["busy"]);
+  });
+
+  it("400 for a forward to the user's own extension, by number or by id", async () => {
+    for (const destId of [myNumber, fx.extensionId]) {
+      const res = await put([{ condition: "always", destType: "extension", destId }]);
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toEqual({ error: "Cannot forward calls to your own extension" });
+    }
+    // Another extension is fine, by id as well.
+    expect((await put([{ condition: "always", destType: "extension", destId: other.extensionId }])).statusCode).toBe(200);
+  });
+
+  it("400 for two rules on the same condition", async () => {
+    const res = await put([
+      { condition: "busy", destType: "voicemail", destId: null },
+      { condition: "busy", destType: "hangup", destId: null },
+    ]);
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toEqual({ error: "Only one forwarding rule per condition (busy)" });
+    expect(await stored()).toHaveLength(0);
+  });
+
+  it("400 for an external forward without a number", async () => {
+    await setExt({ mobileForwardAllowed: true });
+    for (const destId of [null, "", "+", "5", "abc!!"]) {
+      const res = await put([{ condition: "always", destType: "external", destId }]);
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toEqual({ error: "Forward number is required" });
+    }
+  });
+
+  it("400 for a voicemail forward to a mailbox that does not exist", async () => {
+    const res = await put([{ condition: "busy", destType: "voicemail", destId: "999999" }]);
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toEqual({ error: "Voicemail forward target does not exist" });
+    expect((await put([{ condition: "busy", destType: "voicemail", destId: other.extensionId }])).statusCode).toBe(200);
+  });
+
+  it("queue, ring group, flow and schedule targets must exist too", async () => {
+    const n = `5${String(Date.now()).slice(-6)}`;
+    const [q] = await db.insert(queues).values({ number: `${n}1`, name: "fwd-q" }).returning();
+    const [rg] = await db.insert(ringGroups).values({ number: `${n}2`, name: "fwd-rg" }).returning();
+    const [fl] = await db
+      .insert(flows)
+      .values({ name: `fwd-flow-${n}`, draftJson: { nodes: [], edges: [] } })
+      .returning();
+    const [sc] = await db.insert(schedules).values({ name: `fwd-sched-${n}` }).returning();
+    try {
+      const good: Array<[string, string]> = [
+        ["queue", q.number],
+        ["queue", q.id],
+        ["ring_group", rg.number],
+        ["ring_group", rg.id],
+        ["flow", fl.id],
+        ["schedule", sc.id],
+      ];
+      for (const [destType, destId] of good) {
+        const res = await put([{ condition: "always", destType, destId }]);
+        expect(res.statusCode, `${destType} ${destId}`).toBe(200);
+      }
+      const bad: Array<[string, string | null, string]> = [
+        ["queue", "999999", "Forward target queue does not exist"],
+        ["queue", null, "Forward target queue does not exist"],
+        ["ring_group", "00000000-0000-4000-8000-000000000000", "Forward target ring_group does not exist"],
+        ["flow", "not-an-id", "Forward target flow does not exist"],
+        ["schedule", "00000000-0000-4000-8000-000000000000", "Forward target schedule does not exist"],
+      ];
+      for (const [destType, destId, error] of bad) {
+        const res = await put([{ condition: "always", destType, destId }]);
+        expect(res.statusCode, `${destType} ${destId}`).toBe(400);
+        expect(res.json()).toEqual({ error });
+      }
+      // Destinations that need no target.
+      for (const destType of ["hangup", "announce_hangup", "park"]) {
+        expect((await put([{ condition: "always", destType, destId: null }])).statusCode).toBe(200);
+      }
+    } finally {
+      await db.delete(extensionForwarding).where(eq(extensionForwarding.extensionId, fx.extensionId));
+      await db.delete(queues).where(eq(queues.id, q.id));
+      await db.delete(ringGroups).where(eq(ringGroups.id, rg.id));
+      await db.delete(flows).where(eq(flows.id, fl.id));
+      await db.delete(schedules).where(eq(schedules.id, sc.id));
+    }
   });
 });
 
@@ -508,14 +698,55 @@ describe("DND, directory, password", () => {
   });
 
   it("PATCH /me/password sets the portal hash and SIP secret together", async () => {
-    const res = await me("PATCH", "/api/v1/me/password", { password: "N3wPassw0rd" });
+    const res = await me("PATCH", "/api/v1/me/password", { currentPassword: "ext-pw", password: "N3wPassw0rd" });
     expect(res.json()).toEqual({ ok: true });
     const [row] = await db.select().from(extensions).where(eq(extensions.id, fx.extensionId));
     expect(scryptVerify("N3wPassw0rd", row.portalPasswordHash!)).toBe(true);
     expect(decrypt(row.sipSecretEnc)).toBe("N3wPassw0rd");
     expect(tryReloadAsterisk).toHaveBeenCalled();
-    expect((await me("PATCH", "/api/v1/me/password", { password: "short" })).statusCode).toBe(400);
-    expect((await me("PATCH", "/api/v1/me/password", { password: "has space 123" })).statusCode).toBe(400);
+    const change = (password: string) =>
+      me("PATCH", "/api/v1/me/password", { currentPassword: "N3wPassw0rd", password });
+    expect((await change("short")).statusCode).toBe(400);
+    expect((await change("has space 123")).statusCode).toBe(400);
+  });
+
+  it("PATCH /me/password needs the current password", async () => {
+    const before = (await db.select().from(extensions).where(eq(extensions.id, fx.extensionId)))[0];
+    const missing = await me("PATCH", "/api/v1/me/password", { password: "N3wPassw0rd" });
+    expect(missing.statusCode).toBe(400);
+    const wrong = await me("PATCH", "/api/v1/me/password", { currentPassword: "guess", password: "N3wPassw0rd" });
+    expect(wrong.statusCode).toBe(403);
+    expect(wrong.json()).toEqual({ error: "Current password is incorrect" });
+    const after = (await db.select().from(extensions).where(eq(extensions.id, fx.extensionId)))[0];
+    expect(after.portalPasswordHash).toBe(before.portalPasswordHash);
+    expect(after.sipSecretEnc).toBe(before.sipSecretEnc);
+    expect(tryReloadAsterisk).not.toHaveBeenCalled();
+
+    // An extension that never had a portal password has no current one to give.
+    await setExt({ portalPasswordHash: null });
+    const none = await me("PATCH", "/api/v1/me/password", { currentPassword: "ext-pw", password: "N3wPassw0rd" });
+    expect(none.statusCode).toBe(403);
+  });
+
+  it("PATCH /me/password ends every other session of the extension, and only those", async () => {
+    const expiresAt = new Date(Date.now() + 3600_000);
+    const elsewhere = `tok-elsewhere-${tag()}`;
+    await db.insert(sessions).values({ token: elsewhere, actorType: "extension", actorId: fx.extensionId, expiresAt });
+    expect((await app.inject({ method: "GET", url: "/api/v1/me", headers: auth(elsewhere) })).statusCode).toBe(200);
+    const sockets = vi.spyOn(wsModule, "closeSocketsForSession").mockReturnValue(1);
+
+    const res = await me("PATCH", "/api/v1/me/password", { currentPassword: "ext-pw", password: "N3wPassw0rd" });
+    expect(res.statusCode).toBe(200);
+
+    expect((await app.inject({ method: "GET", url: "/api/v1/me", headers: auth(elsewhere) })).statusCode).toBe(401);
+    expect(sockets.mock.calls).toEqual([[elsewhere]]);
+    // The session that made the change, the admin's and another extension's all live on.
+    expect((await me("GET", "/api/v1/me")).statusCode).toBe(200);
+    expect(
+      (await app.inject({ method: "GET", url: "/api/v1/me", headers: auth(other.extensionToken) })).statusCode,
+    ).toBe(200);
+    const left = await db.select().from(sessions).where(inArray(sessions.token, [fx.adminToken, fx.extensionToken]));
+    expect(left).toHaveLength(2);
   });
 });
 

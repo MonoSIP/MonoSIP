@@ -6,7 +6,16 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { db } from "../db/client.js";
-import { webWidgets, widgetDailyStats, widgetSessions } from "../db/schema.js";
+import { DestinationType } from "@monosip/shared";
+import {
+  extensions,
+  flows,
+  queues,
+  ringGroups,
+  webWidgets,
+  widgetDailyStats,
+  widgetSessions,
+} from "../db/schema.js";
 import { config } from "../config.js";
 import { browserWebsocketUrl, clientIsHttps } from "../lib/public-identity.js";
 import { encrypt } from "../lib/crypto.js";
@@ -17,7 +26,9 @@ import { requireAdmin } from "../lib/auth.js";
 const WidgetBody = z.object({
   name: z.string().min(1).max(100),
   number: z.string().regex(/^\d{2,20}$/),
-  destType: z.string().min(1).max(32),
+  // Written into the dialplan comment and resolved at call time: only the
+  // destination kinds the router knows.
+  destType: DestinationType,
   destId: z.string().nullable().optional(),
   allowedOrigins: z.array(z.string().max(255)).max(50).default([]),
   maxConcurrent: z.number().int().min(1).max(50).optional(),
@@ -44,12 +55,26 @@ const WidgetPatch = WidgetBody.extend({
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-async function numberTaken(number: string, exceptId?: string): Promise<boolean> {
-  const rows = await db
+/**
+ * What already answers on this number, or null when it is free. A widget shares
+ * the PBX numbering plan: taking the number of an extension, queue, ring group
+ * or flow leaves one of the two unreachable.
+ */
+async function numberOwner(number: string, exceptId?: string): Promise<string | null> {
+  const widgets = await db
     .select({ id: webWidgets.id })
     .from(webWidgets)
     .where(eq(webWidgets.number, number));
-  return rows.some((r) => r.id !== exceptId);
+  if (widgets.some((r) => r.id !== exceptId)) return "another widget";
+  const [ext] = await db.select({ id: extensions.id }).from(extensions).where(eq(extensions.number, number)).limit(1);
+  if (ext) return "an extension";
+  const [queue] = await db.select({ id: queues.id }).from(queues).where(eq(queues.number, number)).limit(1);
+  if (queue) return "a queue";
+  const [group] = await db.select({ id: ringGroups.id }).from(ringGroups).where(eq(ringGroups.number, number)).limit(1);
+  if (group) return "a ring group";
+  const [flow] = await db.select({ id: flows.id }).from(flows).where(eq(flows.extensionNumber, number)).limit(1);
+  if (flow) return "a flow";
+  return null;
 }
 
 function publicKey(): string {
@@ -170,8 +195,9 @@ export async function widgetRoutes(app: FastifyInstance) {
     const actor = await requireAdmin(req, reply);
     if (!actor) return;
     const body = WidgetBody.parse(req.body);
-    if (await numberTaken(body.number)) {
-      return reply.code(409).send({ error: "Widget number already in use" });
+    const owner = await numberOwner(body.number);
+    if (owner) {
+      return reply.code(409).send({ error: `Widget number already in use by ${owner}` });
     }
     const [row] = await db
       .insert(webWidgets)
@@ -209,8 +235,9 @@ export async function widgetRoutes(app: FastifyInstance) {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: "Not found" });
     const body = WidgetPatch.parse(req.body);
-    if (body.number && (await numberTaken(body.number, id))) {
-      return reply.code(409).send({ error: "Widget number already in use" });
+    const owner = body.number ? await numberOwner(body.number, id) : null;
+    if (owner) {
+      return reply.code(409).send({ error: `Widget number already in use by ${owner}` });
     }
     // An empty PATCH has nothing to set (drizzle rejects an empty SET).
     const [row] = Object.keys(body).length

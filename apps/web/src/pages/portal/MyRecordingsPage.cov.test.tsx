@@ -86,10 +86,16 @@ describe("MyRecordingsPage edge cases", () => {
   });
 
   it("says the list could not be loaded instead of claiming there are no recordings", async () => {
-    get.mockRejectedValue(new Error("boom"));
+    get.mockRejectedValueOnce(new Error("boom")).mockResolvedValue([
+      { id: "r1", callId: "c1", caller: "101", callee: "102", duration: 3, createdAt: "2026-01-01T10:00:00Z" },
+    ]);
     renderPage();
-    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load recordings");
+    const alert = await screen.findByRole("alert");
     expect(screen.queryByText("portal.recordingsEmpty")).not.toBeInTheDocument();
+    // The error offers another try, and a working reply replaces it with the list.
+    await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await screen.findAllByRole("button", { name: "Play" })).not.toHaveLength(0);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("ignores the play button while the closing player animates out", async () => {

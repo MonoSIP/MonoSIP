@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
-import { and, desc, eq, gte, isNull, lt, lte } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, lt, lte, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "../db/client.js";
 import {
@@ -9,6 +9,7 @@ import {
   cdr,
   extensions,
   inboundRoutes,
+  recordingAccessLog,
   recordings,
   trunks,
 } from "../db/schema.js";
@@ -17,7 +18,7 @@ import { ari } from "../asterisk/ari.js";
 import { createReadStream, existsSync } from "node:fs";
 import { ipAllowed } from "../lib/ip-allowlist.js";
 import { announcePublic, openRecording, placeAnnounceCall } from "../lib/announce-call.js";
-import { dialNumberPattern } from "../lib/announce-policy.js";
+import { dialNumberPattern, prefixAllowed, rateBlock } from "../lib/announce-policy.js";
 import { authBlocked, clearAuthFailure, keyExpired, noteAuthFailure, verifyBarrier } from "../lib/api-key-auth.js";
 import { audioContentType } from "../lib/audio-mime.js";
 
@@ -83,8 +84,83 @@ async function authenticate(req: FastifyRequest, perm?: string): Promise<KeyAuth
   return { ok: true, key };
 }
 
+/** Calls placed through originate, per API key: when, and which channels are still up. */
+const originated = new Map<string, { at: number[]; live: Map<string, number> }>();
+/** A channel whose end was never reported stops counting as a live call after this long. */
+const LIVE_CALL_MAX_MS = 4 * 3600_000;
+let originateTracking = false;
+
+function originatedBy(keyId: string, now: number) {
+  const row = originated.get(keyId) ?? { at: [], live: new Map<string, number>() };
+  row.at = row.at.filter((t) => t > now - 60_000);
+  for (const [channel, since] of row.live) {
+    if (since <= now - LIVE_CALL_MAX_MS) row.live.delete(channel);
+  }
+  if (row.at.length || row.live.size) originated.set(keyId, row);
+  else originated.delete(keyId);
+  return row;
+}
+
+/** Forget every tracked originate call (tests only). */
+export function __resetOriginateTrackingForTests(): void {
+  originated.clear();
+}
+
+/**
+ * The key's per-minute and concurrent caps cover every call it places, so
+ * originate shares one budget with the announce calls counted in the database.
+ */
+async function callBudgetBlock(key: ApiKeyRow): Promise<"minute" | "concurrent" | null> {
+  if (key.callsPerMinute == null && key.maxConcurrent == null) return null;
+  const now = Date.now();
+  const mine = originatedBy(key.id, now);
+  const [recent] = await db
+    .select({ n: sql<number>`count(*)::int` })
+    .from(announceCalls)
+    .where(and(eq(announceCalls.apiKeyId, key.id), gte(announceCalls.createdAt, new Date(now - 60_000))));
+  const [active] = await db
+    .select({ n: sql<number>`count(*)::int` })
+    .from(announceCalls)
+    .where(and(eq(announceCalls.apiKeyId, key.id), inArray(announceCalls.status, ["ringing", "answered"])));
+  return rateBlock({
+    perMinute: key.callsPerMinute,
+    recent: Number(recent.n) + mine.at.length,
+    maxConcurrent: key.maxConcurrent,
+    active: Number(active.n) + mine.live.size,
+  });
+}
+
+function noteOriginated(keyId: string, channelId: string | undefined): void {
+  const now = Date.now();
+  const row = originatedBy(keyId, now);
+  row.at.push(now);
+  if (channelId) {
+    row.live.set(channelId, now);
+    // The channel runs in the dialplan, not in an ARI app: without a
+    // subscription its end is never reported and it would count as live.
+    void ari.subscribeChannel("monosip-outbound", channelId);
+  }
+  originated.set(keyId, row);
+}
+
+/** Who played a recording through the API is logged like panel and portal plays. */
+async function logKeyStream(recordingId: string, keyId: string): Promise<void> {
+  await db.insert(recordingAccessLog).values({
+    recordingId,
+    actorType: "api_key",
+    actorId: keyId,
+    action: "stream",
+  });
+}
 
 export async function integrationRoutes(app: FastifyInstance) {
+  if (!originateTracking) {
+    originateTracking = true;
+    ari.on("channelDestroyed", (channelId: string) => {
+      for (const row of originated.values()) row.live.delete(channelId);
+    });
+  }
+
   app.post("/api/v1/ext/calls/originate", async (req, reply) => {
     const authn = await authenticate(req, "originate");
     if (!authn.ok) return reply.code(authn.status).send({ error: authn.error });
@@ -104,24 +180,52 @@ export async function integrationRoutes(app: FastifyInstance) {
     if (await isBlacklisted(body.number, "outbound")) {
       return reply.code(403).send({ error: "Number blacklisted" });
     }
+    // Same limits as an announce call: the key's prefixes fence external
+    // numbers (extensions are always reachable), and its call caps apply.
+    const digits = body.number.replace(/\D/g, "");
+    const [internal] = /^\d{2,6}$/.test(digits)
+      ? await db
+          .select({ number: extensions.number })
+          .from(extensions)
+          .where(eq(extensions.number, digits))
+          .limit(1)
+      : [];
+    if (!internal && !prefixAllowed(body.number, (authn.key.prefixes as string[]) ?? [])) {
+      return reply.code(403).send({ error: "Number prefix not allowed" });
+    }
+    if (await callBudgetBlock(authn.key)) {
+      return reply.code(429).send({ error: "Rate limit" });
+    }
+    const [ext] = await db
+      .select()
+      .from(extensions)
+      .where(eq(extensions.number, body.extension))
+      .limit(1);
+    if (!ext) return reply.code(404).send({ error: "Unknown extension" });
     const policy = await checkExtensionOutbound(body.extension, body.number, s);
     if (!policy.ok) {
       return reply.code(403).send({ error: policy.reason });
     }
-    let callerId = body.callerId;
-    if (!callerId) {
-      const [ext] = await db
-        .select()
-        .from(extensions)
-        .where(eq(extensions.number, body.extension))
-        .limit(1);
-      if (ext?.outboundCli) callerId = `${ext.name || ext.number} <${ext.outboundCli}>`;
+    // The call rings this extension first: with no phone registered there is
+    // nothing to ring, and Asterisk would only fail the request.
+    if (!(await ari.endpointState(body.extension)).online) {
+      return reply.code(409).send({ error: "Extension is not registered" });
     }
-    const result = await ari.originate({
-      endpoint: await ari.originateEndpointForExtension(body.extension),
-      extension: body.number,
-      callerId,
-    });
+    const callerId =
+      body.callerId ||
+      (ext.outboundCli ? `${ext.name || ext.number} <${ext.outboundCli}>` : undefined);
+    let result: { id?: string };
+    try {
+      result = (await ari.originate({
+        endpoint: await ari.originateEndpointForExtension(body.extension),
+        extension: body.number,
+        callerId,
+      })) as { id?: string };
+    } catch (e) {
+      req.log.warn({ err: e }, "originate failed");
+      return reply.code(502).send({ error: "The PBX could not place the call" });
+    }
+    noteOriginated(authn.key.id, result?.id);
     return { ok: true, result };
   });
 
@@ -144,20 +248,23 @@ export async function integrationRoutes(app: FastifyInstance) {
     if (q.callId) clauses.push(eq(cdr.callId, q.callId));
     if (q.direction) clauses.push(eq(cdr.direction, q.direction));
     if (q.disposition) clauses.push(eq(cdr.disposition, q.disposition));
-    if (q.from) {
-      const d = new Date(q.from);
-      if (!Number.isNaN(d.getTime())) clauses.push(gte(cdr.startedAt, d));
+    // An unreadable bound must not be dropped: the caller would get the whole
+    // table back and take it for the window they asked for.
+    const bound: { from?: Date; to?: Date; cursor?: Date } = {};
+    for (const name of ["from", "to", "cursor"] as const) {
+      const raw = q[name];
+      if (raw === undefined) continue;
+      const d = new Date(raw);
+      if (Number.isNaN(d.getTime())) {
+        return reply.code(400).send({ error: `Invalid ${name}: expected an ISO 8601 date-time` });
+      }
+      bound[name] = d;
     }
-    if (q.to) {
-      const d = new Date(q.to);
-      if (!Number.isNaN(d.getTime())) clauses.push(lte(cdr.startedAt, d));
-    }
-    if (q.cursor) {
-      // The cursor is the last startedAt of the previous page: strictly older
-      // rows only, or that boundary row is served again on every page.
-      const d = new Date(q.cursor);
-      if (!Number.isNaN(d.getTime())) clauses.push(lt(cdr.startedAt, d));
-    }
+    if (bound.from) clauses.push(gte(cdr.startedAt, bound.from));
+    if (bound.to) clauses.push(lte(cdr.startedAt, bound.to));
+    // The cursor is the last startedAt of the previous page: strictly older
+    // rows only, or that boundary row is served again on every page.
+    if (bound.cursor) clauses.push(lt(cdr.startedAt, bound.cursor));
     const where = clauses.length ? and(...clauses) : undefined;
     const limit = q.limit ?? 200;
     return db
@@ -256,6 +363,7 @@ export async function integrationRoutes(app: FastifyInstance) {
     }
     const [rec] = await db.select().from(recordings).where(eq(recordings.id, id));
     if (!rec || !existsSync(rec.filePath)) return reply.code(404).send({ error: "Not found" });
+    await logKeyStream(rec.id, authn.key.id);
     reply.header("content-type", audioContentType(rec.filePath));
     return reply.send(createReadStream(rec.filePath));
   });
@@ -321,6 +429,7 @@ export async function integrationRoutes(app: FastifyInstance) {
     const [rec] = await db.select().from(recordings).where(eq(recordings.id, row.recordingId));
     const audio = rec ? openRecording(rec.filePath) : null;
     if (!audio) return reply.code(404).send({ error: "Not found" });
+    await logKeyStream(row.recordingId, key.id);
     reply.header("content-type", audio.type);
     return reply.send(audio.stream);
   });

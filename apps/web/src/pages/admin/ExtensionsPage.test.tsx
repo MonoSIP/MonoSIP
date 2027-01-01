@@ -89,6 +89,12 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+/** Confirms the delete dialog that every delete now goes through. */
+async function confirmDelete() {
+  const dialog = await screen.findByRole("alertdialog");
+  await ue().click(within(dialog).getByRole("button", { name: "Delete" }));
+}
+
 const NAMES: Record<string, string> = { "201": "Ali", "202": "Ayse", "203": "Can" };
 
 async function openEdit(number: string) {
@@ -140,11 +146,17 @@ describe("ExtensionsPage list", () => {
     const row = (await screen.findByText("Ali")).closest("tr") as HTMLElement;
     const del = within(row).getByRole("button", { name: "common.delete" });
     await ue().click(del);
+    // Nothing is deleted until the admin confirms, and the dialog names the extension.
+    expect(apiDelete).not.toHaveBeenCalled();
+    expect(await screen.findByText("Delete extension 201 — Ali? This cannot be undone.")).toBeInTheDocument();
+    await confirmDelete();
     expect(apiDelete).toHaveBeenCalledWith("/api/v1/admin/extensions/e1");
     await waitFor(() => expect(del).toBeDisabled());
     fireEvent.click(del);
     expect(apiDelete).toHaveBeenCalledTimes(1);
+    expect(toastSuccess).not.toHaveBeenCalled();
     d.resolve({});
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Extension deleted"));
     await waitFor(() => expect(apiGet.mock.calls.filter((c) => c[0] === "/api/v1/admin/extensions").length).toBe(2));
   });
 
@@ -153,7 +165,29 @@ describe("ExtensionsPage list", () => {
     renderPage(<ExtensionsPage />);
     const row = (await screen.findByText("Ali")).closest("tr") as HTMLElement;
     await ue().click(within(row).getByRole("button", { name: "common.delete" }));
+    await confirmDelete();
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("Extension in use by a queue"));
+    expect(toastSuccess).not.toHaveBeenCalled();
+  });
+
+  it("keeps the extension when the confirmation is cancelled", async () => {
+    renderPage(<ExtensionsPage />);
+    const row = (await screen.findByText("Ali")).closest("tr") as HTMLElement;
+    await ue().click(within(row).getByRole("button", { name: "common.delete" }));
+    const dialog = await screen.findByRole("alertdialog");
+    await ue().click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(apiDelete).not.toHaveBeenCalled();
+  });
+
+  it("shows a load error with a retry instead of an empty table when the list request fails", async () => {
+    apiGet.mockRejectedValueOnce(new Error("Internal error"));
+    renderPage(<ExtensionsPage />);
+    const alert = await screen.findByRole("alert");
+    expect(screen.queryByRole("columnheader", { name: "extensions.name" })).not.toBeInTheDocument();
+    await ue().click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Ali")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });
 
@@ -164,7 +198,7 @@ describe("ExtensionsPage create", () => {
     return screen.findByRole("dialog", { name: "Add extension" });
   }
 
-  it("creates with a chosen password and shows the returned password", async () => {
+  it("creates with a chosen password and does not repeat it back", async () => {
     apiPost.mockResolvedValue({ portalPassword: "Secret-123" });
     const dialog = await openAdd();
     const user = ue();
@@ -179,11 +213,39 @@ describe("ExtensionsPage create", () => {
         portalPassword: "Secret-123",
       }),
     );
-    expect(toastSuccess).toHaveBeenCalledWith("Extension created. Password (portal + SIP): Secret-123", { duration: 15000 });
+    expect(toastSuccess).toHaveBeenCalledWith("Extension created");
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   });
 
-  it("omits the password when empty and reports OK when none comes back", async () => {
+  it("keeps a generated password on screen until dismissed, with a copy button", async () => {
+    apiPost.mockResolvedValue({ portalPassword: "Gen-pass-4567" });
+    const dialog = await openAdd();
+    const user = ue();
+    // user-event installs its own clipboard; spy on that one.
+    const writeText = vi
+      .spyOn(navigator.clipboard, "writeText")
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("denied"));
+    await user.type(within(dialog).getByLabelText("extensions.number"), "204");
+    await user.type(within(dialog).getByLabelText("extensions.name"), "Deniz");
+    await user.click(within(dialog).getByRole("button", { name: "extensions.add" }));
+    const shown = await screen.findByRole("dialog", { name: "Password for extension 204" });
+    expect(within(shown).getByText("Gen-pass-4567")).toBeInTheDocument();
+    // The password is not put in a toast that disappears on its own.
+    expect(toastSuccess).toHaveBeenCalledWith("Extension created");
+    expect(JSON.stringify(toastSuccess.mock.calls)).not.toContain("Gen-pass-4567");
+    await user.click(within(shown).getByRole("button", { name: "Copy" }));
+    expect(writeText).toHaveBeenCalledWith("Gen-pass-4567");
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Copied"));
+    await user.click(within(shown).getByRole("button", { name: "Copy" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Copy failed"));
+    // Still there after both toasts; only Done removes it.
+    expect(within(shown).getByText("Gen-pass-4567")).toBeInTheDocument();
+    await user.click(within(shown).getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(screen.queryByText("Gen-pass-4567")).not.toBeInTheDocument());
+  });
+
+  it("omits the password when empty and reports the creation when none comes back", async () => {
     apiPost.mockResolvedValue({});
     const dialog = await openAdd();
     const user = ue();
@@ -191,7 +253,8 @@ describe("ExtensionsPage create", () => {
     await user.type(within(dialog).getByLabelText("extensions.name"), "Deniz");
     await user.click(within(dialog).getByRole("button", { name: "extensions.add" }));
     await waitFor(() => expect(apiPost).toHaveBeenCalledWith("/api/v1/admin/extensions", { number: "204", name: "Deniz" }));
-    expect(toastSuccess).toHaveBeenCalledWith("OK", { duration: 15000 });
+    expect(toastSuccess).toHaveBeenCalledWith("Extension created");
+    expect(screen.queryByRole("dialog", { name: /Password for extension/ })).not.toBeInTheDocument();
   });
 
   it.each([
@@ -242,8 +305,14 @@ describe("ExtensionsPage edit", () => {
     await waitFor(() => expect(within(dialog).getByLabelText("Outbound CLI")).toHaveValue("02120000000"));
     expect(within(dialog).getByLabelText("Daily spend limit (min)")).toHaveValue(30);
     expect(within(dialog).getByLabelText("Monthly spend limit (min)")).toHaveValue(null);
-    expect(within(dialog).getByRole("checkbox", { name: "Intl" })).toBeChecked();
+    expect(within(dialog).getByRole("checkbox", { name: "International" })).toBeChecked();
     expect(within(dialog).getByRole("checkbox", { name: "Mobile" })).not.toBeChecked();
+    // Permissions, the recording mode and the forwarding condition are named in words, not as stored.
+    expect(within(dialog).getByRole("checkbox", { name: "Short numbers (444)" })).toBeInTheDocument();
+    expect(within(dialog).queryByRole("checkbox", { name: "444" })).toBeNull();
+    expect(within(dialog).getByLabelText("Recording")).toHaveTextContent(/^(Off|Always|external only)$/);
+    expect(within(dialog).getAllByRole("combobox").some((c) => c.textContent === "Busy")).toBe(true);
+    expect(within(dialog).getAllByRole("combobox").some((c) => c.textContent === "busy")).toBe(false);
     expect(within(dialog).getByRole("checkbox", { name: "Listen recordings" })).not.toBeChecked();
     expect(within(dialog).getByTitle("Ring seconds")).toHaveValue(35);
     // The secretary picker never offers the extension itself.
@@ -339,7 +408,16 @@ describe("ExtensionsPage edit", () => {
     await user.click(within(dialog).getByRole("button", { name: "Add rule" }));
     expect(within(dialog).getAllByTitle("Ring seconds")).toHaveLength(2);
     const conds = within(dialog).getAllByRole("combobox", { name: "Forwarding rules" });
-    await pickOption(conds[0]!, "always");
+    // Conditions are offered in words, not as stored codes.
+    await ue().click(conds[0]!);
+    expect(within(await screen.findByRole("listbox")).getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "Always",
+      "No answer",
+      "Busy",
+      "Unavailable",
+    ]);
+    await ue().keyboard("{Escape}");
+    await pickOption(conds[0]!, "Always");
     fireEvent.change(within(dialog).getAllByTitle("Ring seconds")[0]!, { target: { value: "45" } });
     await pickOption(within(dialog).getAllByRole("combobox", { name: "Target" })[0]!, "203 — Can");
     await pickOption(within(dialog).getAllByRole("combobox", { name: "Type" })[1]!, "Hangup");
@@ -367,7 +445,7 @@ describe("ExtensionsPage edit", () => {
     await waitFor(() => expect(apiGet).toHaveBeenCalledWith("/api/v1/admin/extensions/e3"));
     // Both loads failed and are ignored: fields fall back to the row and defaults.
     expect(within(dialog).getByLabelText("Daily spend limit (min)")).toHaveValue(null);
-    expect(within(dialog).getByRole("checkbox", { name: "Intl" })).not.toBeChecked();
+    expect(within(dialog).getByRole("checkbox", { name: "International" })).not.toBeChecked();
     await ue().click(within(dialog).getByRole("button", { name: "common.save" }));
     await waitFor(() => expect(apiPut).toHaveBeenCalled());
     expect(apiPut.mock.calls[0]).toEqual([
@@ -474,7 +552,7 @@ describe("ExtensionsPage edit", () => {
     // Regression: A's forwarding, permissions and CLI used to land in B's form.
     expect(within(dialog).getByTitle("Ring seconds")).toHaveValue(20);
     expect(within(dialog).getByLabelText("Outbound CLI")).toHaveValue("");
-    expect(within(dialog).getByRole("checkbox", { name: "Intl" })).not.toBeChecked();
+    expect(within(dialog).getByRole("checkbox", { name: "International" })).not.toBeChecked();
   });
 
   it("fills a generated password, validates a typed one and sends it on save", async () => {
@@ -522,13 +600,27 @@ describe("ExtensionsPage edit", () => {
     const dialog = await openEdit("202");
     const btn = within(dialog).getByRole("button", { name: "Generate new password now" });
     await ue().click(btn);
-    await waitFor(() =>
-      expect(toastSuccess).toHaveBeenCalledWith("New password (portal + SIP): Fresh-pass-9", { duration: 15000 }),
-    );
+    // The new password stays in the editor until the admin dismisses it; the editor stays open.
+    const shown = await within(dialog).findByRole("group", { name: "Password for extension 202" });
+    expect(within(shown).getByText("Fresh-pass-9")).toBeInTheDocument();
     expect(apiPost).toHaveBeenCalledWith("/api/v1/admin/extensions/e2/reset-password");
-    apiPost.mockRejectedValueOnce(new Error("nope"));
+    await ue().click(within(shown).getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(screen.queryByText("Fresh-pass-9")).not.toBeInTheDocument());
+    expect(screen.getByRole("dialog", { name: "Edit extension 202" })).toBeInTheDocument();
+    // Closing the editor with the password still showing moves it to its own dialog.
+    apiPost.mockResolvedValueOnce({ portalPassword: "Later-pass-3" });
     await ue().click(btn);
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Error: nope"));
+    await within(dialog).findByText("Later-pass-3");
+    await ue().click(within(dialog).getByRole("button", { name: "common.cancel" }));
+    const own = await screen.findByRole("dialog", { name: "Password for extension 202" });
+    expect(within(own).getByText("Later-pass-3")).toBeInTheDocument();
+    await ue().keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByText("Later-pass-3")).not.toBeInTheDocument());
+    await openEdit("202");
+    apiPost.mockRejectedValueOnce(new Error("nope"));
+    await ue().click(await screen.findByRole("button", { name: "Generate new password now" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("nope"));
+    expect(toastSuccess).not.toHaveBeenCalled();
   });
 
   it("closes on Escape", async () => {
@@ -541,7 +633,8 @@ describe("ExtensionsPage edit", () => {
 
 describe("ExtensionsPage CSV", () => {
   it("downloads the export as a CSV file", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({ ok: true, text: async () => "number,name\n201,Ali" });
+    const body = new Blob(["\uFEFFnumber,name\n201,Ali"], { type: "text/csv" });
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, blob: async () => body });
     vi.stubGlobal("fetch", fetchMock);
     const createObjectURL = vi.fn(() => "blob:csv");
     Object.assign(URL, { createObjectURL });
@@ -553,6 +646,8 @@ describe("ExtensionsPage CSV", () => {
     const anchor = click.mock.instances[0] as unknown as HTMLAnchorElement;
     expect(anchor.download).toBe("extensions.csv");
     expect(anchor.href).toBe("blob:csv");
+    // The server's bytes are saved untouched, byte-order mark included.
+    expect(createObjectURL).toHaveBeenCalledWith(body);
     click.mockRestore();
   });
 
@@ -561,7 +656,7 @@ describe("ExtensionsPage CSV", () => {
     const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
     renderPage(<ExtensionsPage />);
     await ue().click(await screen.findByRole("button", { name: "Export CSV" }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Error: 403 Forbidden"));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("403 Forbidden"));
     expect(click).not.toHaveBeenCalled();
     click.mockRestore();
   });
@@ -590,7 +685,8 @@ describe("ExtensionsPage CSV", () => {
     const input = container.querySelector('input[type="file"]') as HTMLInputElement;
     fireEvent.change(input, { target: { files: [] } });
     expect(apiPost).not.toHaveBeenCalled();
-    pickFile(input, csvFile("n"));
+    // A headerless file in export order is still a CSV.
+    pickFile(input, csvFile("\uFEFF\n301;Eda\n"));
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Import: +0 / ~3"));
     expect(screen.queryByText("Imported extension passwords")).not.toBeInTheDocument();
   });
@@ -600,8 +696,36 @@ describe("ExtensionsPage CSV", () => {
     const { container } = renderPage(<ExtensionsPage />);
     await screen.findByText("Ali");
     const input = container.querySelector('input[type="file"]') as HTMLInputElement;
-    pickFile(input, csvFile("n"));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Error: bad csv"));
+    pickFile(input, csvFile("number,name\n301,Eda"));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("bad csv"));
+  });
+
+  it("refuses a file that is not an extensions CSV without sending it", async () => {
+    const { container } = renderPage(<ExtensionsPage />);
+    await screen.findByText("Ali");
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+    pickFile(input, csvFile("just some notes\nnot a table"));
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith(
+        "This is not an extensions CSV file: the first row must name the columns (number, name, …).",
+      ),
+    );
+    pickFile(input, csvFile(""));
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(2));
+    expect(apiPost).not.toHaveBeenCalled();
+    expect(toastSuccess).not.toHaveBeenCalled();
+  });
+
+  it("reports an import that changed nothing as an error, not as a success", async () => {
+    apiPost.mockResolvedValue({ created: 0, updated: 0, credentials: [] });
+    const { container } = renderPage(<ExtensionsPage />);
+    await screen.findByText("Ali");
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+    pickFile(input, csvFile("number,name\nabc,"));
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith("No extension was imported. Check the numbers and names in the file."),
+    );
+    expect(toastSuccess).not.toHaveBeenCalled();
   });
 });
 
@@ -612,12 +736,15 @@ describe("ExtensionsPage edge paths", () => {
     const row = (await screen.findByText("Ali")).closest("tr") as HTMLElement;
     const del = within(row).getByRole("button", { name: "common.delete" });
     await ue().click(del);
+    await confirmDelete();
     await waitFor(() => expect(del).toBeDisabled());
 
     invokeClick(del);
     expect(apiDelete).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
     const other = screen.getByText("Can").closest("tr") as HTMLElement;
     await ue().click(within(other).getByRole("button", { name: "common.delete" }));
+    await confirmDelete();
     expect(apiDelete).toHaveBeenLastCalledWith("/api/v1/admin/extensions/e3");
   });
 

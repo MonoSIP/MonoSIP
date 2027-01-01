@@ -3,7 +3,7 @@
  * Run: pnpm --filter @monosip/web test:e2e   (chained after flow-designer.e2e.mjs)
  *
  * Uses Playwright's file-chooser API against the real upload inputs:
- *  - PromptsPage create-with-upload (visible input[type=file] in the form)
+ *  - PromptsPage create-with-upload (the form's "Choose file" button)
  *  - PromptsPage per-row replace-audio (button arms a hidden picker)
  *  - MohPage per-class Upload (button arms a hidden picker)
  * All /api/v1 traffic is intercepted; a minimal valid WAV is generated inline.
@@ -88,7 +88,8 @@ try {
   await page.getByRole("button", { name: /create/i }).click();
   const formInput = page.locator("form input[type=file]");
   await formInput.waitFor({ state: "attached", timeout: 15_000 });
-  await uploadViaFileChooser(formInput);
+  // The input itself is hidden; the app's own "Choose file" button opens the chooser.
+  await uploadViaFileChooser(page.locator("form").getByRole("button", { name: "Choose file", exact: true }));
   await Promise.all([
     page.waitForResponse(
       (r) => r.request().method() === "POST" && r.url().endsWith("/api/v1/admin/prompts/upload"),

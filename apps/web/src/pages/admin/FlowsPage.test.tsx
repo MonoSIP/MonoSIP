@@ -34,6 +34,14 @@ vi.mock("react-i18next", async (importOriginal) => {
 });
 
 import { FlowsPage } from "./FlowsPage";
+import i18n from "../../i18n";
+
+/** Clicks the flow's delete button and confirms (or cancels) the dialog. */
+async function deleteFlow(name: string, answer: "Delete" | "Cancel" = "Delete") {
+  await userEvent.click(within(row(name)).getByRole("button", { name: "common.delete" }));
+  const confirm = await screen.findByRole("alertdialog");
+  await userEvent.click(within(confirm).getByRole("button", { name: answer }));
+}
 
 let flows: Array<Record<string, unknown>>;
 
@@ -106,6 +114,7 @@ describe("FlowsPage", () => {
     );
     expect(await screen.findByText("Support")).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(toastSuccess).toHaveBeenCalledWith("Flow created");
 
     // The form is reset for the next flow.
     await userEvent.click(screen.getByRole("button", { name: "common.create" }));
@@ -153,7 +162,7 @@ describe("FlowsPage", () => {
     });
     renderPage();
     await screen.findByText("Night");
-    await userEvent.click(within(row("Night")).getByRole("button", { name: "common.delete" }));
+    await deleteFlow("Night");
     await waitFor(() => expect(apiDelete).toHaveBeenCalledWith("/api/v1/admin/flows/f2"));
     await waitFor(() => expect(screen.queryByText("Night")).toBeNull());
     expect(toastSuccess).toHaveBeenCalledWith("Flow deleted");
@@ -164,8 +173,7 @@ describe("FlowsPage", () => {
     apiDelete.mockReturnValue(new Promise((_, r) => (reject = r)));
     renderPage();
     await screen.findByText("Night");
-    const del = within(row("Night")).getByRole("button", { name: "common.delete" });
-    await userEvent.click(del);
+    await deleteFlow("Night");
     await waitFor(() => expect(apiDelete).toHaveBeenCalledTimes(1));
     const again = within(row("Night")).getByRole("button", { name: "common.delete" });
     expect(again).toBeDisabled();
@@ -176,6 +184,45 @@ describe("FlowsPage", () => {
     reject(new Error("flow is routed"));
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("flow is routed"));
     expect(screen.getByText("Night")).toBeInTheDocument();
+    // The list is reloaded after a refusal too.
+    await waitFor(() => expect(apiGet).toHaveBeenCalledTimes(2));
+  });
+
+  it("asks before deleting, naming the flow and whether it is published", async () => {
+    renderPage();
+    await screen.findByText("Night");
+    await userEvent.click(within(row("Main IVR")).getByRole("button", { name: "common.delete" }));
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent("Delete published flow Main IVR?");
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+
+    await userEvent.click(within(row("Night")).getByRole("button", { name: "common.delete" }));
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent("Delete flow Night?");
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(apiDelete).not.toHaveBeenCalled();
+    expect(screen.getByText("Night")).toBeInTheDocument();
+  });
+
+  it("shows an error with a retry instead of an empty table when the list fails", async () => {
+    apiGet.mockRejectedValueOnce(new Error("Internal error"));
+    renderPage();
+    const alert = await screen.findByRole("alert");
+    expect(screen.queryByRole("table")).toBeNull();
+    await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Main IVR")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("translates the publish status", async () => {
+    await i18n.changeLanguage("tr");
+    try {
+      renderPage();
+      await screen.findByText("Main IVR");
+      expect(within(row("Main IVR")).getByText("Yayında")).toBeInTheDocument();
+      expect(within(row("Night")).getByText("Taslak")).toBeInTheDocument();
+    } finally {
+      await i18n.changeLanguage("en");
+    }
   });
 
   it("closes the create dialog without saving", async () => {

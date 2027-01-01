@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import { MemoryRouter, Outlet } from "react-router-dom";
 
 const h = vi.hoisted(() => {
@@ -7,6 +7,7 @@ const h = vi.hoisted(() => {
   return {
     failing,
     api: { get: vi.fn(async (_p: string): Promise<unknown> => ({})) },
+    lost: { fn: null as (() => void) | null },
   };
 });
 
@@ -22,7 +23,7 @@ async function stub(name: string) {
   return { [name]: Comp };
 }
 
-vi.mock("./lib/api", () => ({ api: h.api }));
+vi.mock("./lib/api", () => ({ api: h.api, onSessionLost: (fn: (() => void) | null) => (h.lost.fn = fn) }));
 vi.mock("./pages/LoginPage", async () => stub("LoginPage"));
 vi.mock("./layouts/AdminLayout", async () => stub("AdminLayout"));
 vi.mock("./layouts/PortalLayout", async () => stub("PortalLayout"));
@@ -140,6 +141,16 @@ describe("App routing", () => {
     h.api.get.mockResolvedValueOnce({ actor: admin });
     renderAt("/voicemail");
     expect(await screen.findByText("page:DashboardPage")).toBeInTheDocument();
+  });
+
+  it("sends the user to login when the session ends under an open page", async () => {
+    h.api.get.mockResolvedValueOnce({ actor: admin });
+    const view = renderAt("/");
+    expect(await screen.findByText("page:DashboardPage")).toBeInTheDocument();
+    act(() => h.lost.fn!());
+    expect(await screen.findByText("page:LoginPage")).toBeInTheDocument();
+    view.unmount();
+    expect(h.lost.fn).toBeNull();
   });
 
   it("still serves the login page to a signed-in user", async () => {

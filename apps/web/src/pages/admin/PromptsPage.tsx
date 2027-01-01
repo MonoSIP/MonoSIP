@@ -7,6 +7,7 @@ import { api } from "../../lib/api";
 import { Button, IconBtn, Modal, PageHeader, SectionCard, SelectField, TextAreaField, TextField } from "../../components/ui";
 import { voiceOptions } from "./flow/nodeMeta";
 import { tr } from "../../i18n";
+import { LoadError } from "../../components/feedback";
 import { fmtDateTime } from "../../lib/datetime";
 
 type PromptRow = {
@@ -125,6 +126,20 @@ export function PromptsPage() {
     }
   }
 
+  // A file or text left over from a cancelled dialog would be sent with the next
+  // prompt, so every way of closing it starts the form from scratch.
+  function resetForm() {
+    setName("");
+    setTtsText("");
+    setAudioFile(null);
+    if (fileRef.current) fileRef.current.value = "";
+  }
+
+  function setFormOpenAndReset(open: boolean) {
+    if (!open) resetForm();
+    setFormOpen(open);
+  }
+
   const list = useQuery({
     queryKey: ["prompts"],
     queryFn: () => api.get<PromptRow[]>("/api/v1/admin/prompts"),
@@ -162,11 +177,7 @@ export function PromptsPage() {
           ? t("prompts.uploaded", { defaultValue: "Audio uploaded" })
           : t("prompts.saved", { defaultValue: "Prompt saved" }),
       );
-      setName("");
-      setTtsText("");
-      setAudioFile(null);
-      if (fileRef.current) fileRef.current.value = "";
-      setFormOpen(false);
+      setFormOpenAndReset(false);
       void qc.invalidateQueries({ queryKey: ["prompts"] });
     },
     onError: (e: Error) => toast.error(e.message),
@@ -263,6 +274,9 @@ export function PromptsPage() {
           </Button>
         }
       >
+        {list.isError ? (
+          <LoadError onRetry={() => void list.refetch()} />
+        ) : (
         <table className="table">
             <thead>
               <tr>
@@ -302,7 +316,7 @@ export function PromptsPage() {
                     <td className="whitespace-nowrap text-xs text-[var(--text-muted)]">
                       {isCache ? fmtDate(p.expiresAt) : "—"}
                     </td>
-                    <td className="font-mono text-xs">{p.filePath ? "yes" : "—"}</td>
+                    <td className="font-mono text-xs">{p.filePath ? tr("yes") : "—"}</td>
                     <td className="col-actions">
                       <div className="btn-icon-row">
                         {p.filePath && (
@@ -359,11 +373,12 @@ export function PromptsPage() {
               )}
             </tbody>
           </table>
+        )}
       </SectionCard>
 
       <Modal
         open={formOpen}
-        onOpenChange={setFormOpen}
+        onOpenChange={setFormOpenAndReset}
         title={t("common.create", { defaultValue: "Create prompt" })}
         maxWidth="44rem"
       >
@@ -375,6 +390,13 @@ export function PromptsPage() {
               toast.error(t("prompts.nameRequired", { defaultValue: "Name is required" }));
               return;
             }
+            // A prompt with neither text nor audio has nothing to play.
+            if (!ttsText.trim() && !audioFile) {
+              toast.error(
+                t("prompts.contentRequired", { defaultValue: "Enter the text to speak or choose an audio file" }),
+              );
+              return;
+            }
             if (create.isPending) return;
             create.mutate();
           }}
@@ -382,7 +404,7 @@ export function PromptsPage() {
           <TextField
             label={t("prompts.name", { defaultValue: "Name" })}
             icon={Tag}
-            placeholder={t("prompts.name")}
+            placeholder={t("prompts.name", { defaultValue: "Name" })}
             value={name}
             onChange={(e) => setName(e.target.value)}
             required={!audioFile}
@@ -434,13 +456,18 @@ export function PromptsPage() {
                 ref={fileRef}
                 type="file"
                 accept=".wav,.ulaw,.alaw,.gsm,audio/wav,audio/x-wav,audio/*"
-                className="block w-full max-w-md text-sm file:mr-3 file:rounded-lg file:border-0 file:bg-[var(--accent)] file:px-3 file:py-1.5 file:text-sm file:font-medium file:text-[var(--bg)]"
+                className="hidden"
+                aria-label={t("prompts.uploadTitle", { defaultValue: "Audio file upload" })}
                 onChange={(e) => {
                   const f = e.target.files?.[0] ?? null;
                   setAudioFile(f);
                   if (f && !name.trim()) setName(f.name.replace(/\.[^.]+$/, ""));
                 }}
               />
+              {/* The browser's own file button is labelled in the browser's language, not the app's. */}
+              <Button type="button" onClick={() => fileRef.current?.click()}>
+                <Upload size={14} aria-hidden /> {t("prompts.chooseFile", { defaultValue: "Choose file" })}
+              </Button>
               {audioFile && (
                 <span className="text-sm text-[var(--text-muted)]">
                   {audioFile.name} ({Math.round(audioFile.size / 1024)} {tr("KB)")}

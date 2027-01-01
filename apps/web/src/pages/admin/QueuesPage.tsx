@@ -4,7 +4,8 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { Headphones, ListOrdered, Pencil, Plus, Trash2 } from "lucide-react";
 import { api } from "../../lib/api";
-import { DestPicker } from "../../components/DestPicker";
+import { DestPicker, destNeedsTarget } from "../../components/DestPicker";
+import { LoadError, useConfirmDelete } from "../../components/feedback";
 import { Button, Checkbox, IconBtn, Modal, PageHeader, SectionCard, SelectField, TextField, usePendingAction } from "../../components/ui";
 import { tr } from "../../i18n";
 import { SPEECH_VOICES, voiceOptions } from "./flow/nodeMeta";
@@ -35,12 +36,26 @@ type Queue = {
   members: Member[];
 };
 
-const STRATEGIES = ["ringall", "leastrecent", "fewestcalls", "random", "rrmemory", "linear"] as const;
+// Asterisk's strategy identifiers mean nothing to an operator; the stored value stays the identifier.
+const STRATEGIES = [
+  { value: "ringall", label: "Ring all" },
+  { value: "leastrecent", label: "Least recently called" },
+  { value: "fewestcalls", label: "Fewest calls" },
+  { value: "random", label: "Random" },
+  { value: "rrmemory", label: "Round robin" },
+  { value: "linear", label: "In listed order" },
+] as const;
+
+function strategyLabel(value: string): string {
+  const known = STRATEGIES.find((s) => s.value === value);
+  return known ? tr(known.label) : value;
+}
 
 export function QueuesPage() {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const actions = usePendingAction();
+  const { confirmDelete, dialog: deleteDialog } = useConfirmDelete();
   const [name, setName] = useState("");
   const [number, setNumber] = useState("");
   const [strategy, setStrategy] = useState("rrmemory");
@@ -132,6 +147,21 @@ export function QueuesPage() {
     },
     onError: (e: Error) => toast.error(e.message),
   });
+
+  /** What is wrong with the form, or null. Checked before sending so the field is named. */
+  function formError(): string | null {
+    if (!Number.isInteger(maxWait) || maxWait < 0) {
+      return tr("Max wait must be a whole number of seconds, 0 or more");
+    }
+    const overflows: Array<[string, string, string | null]> = [
+      ["Timeout overflow", timeoutDestType, timeoutDestId],
+      ["Full overflow", fullDestType, fullDestId],
+      ["Join-empty overflow", joinDestType, joinDestId],
+    ];
+    // A destination type without a target would send overflowing callers nowhere.
+    const missing = overflows.find(([, type, id]) => destNeedsTarget(type) && !id);
+    return missing ? tr("{{v0}}: choose a target", { v0: tr(missing[0]) }) : null;
+  }
 
   function resetForm() {
     setEditId(null);
@@ -245,6 +275,9 @@ export function QueuesPage() {
           </Button>
         }
       >
+        {list.isError ? (
+          <LoadError onRetry={() => void list.refetch()} />
+        ) : (
         <table className="table">
           <thead>
             <tr>
@@ -261,7 +294,7 @@ export function QueuesPage() {
               <tr key={q.id}>
                 <td className="font-mono">{q.number}</td>
                 <td>{q.name}</td>
-                <td>{q.strategy}</td>
+                <td>{strategyLabel(q.strategy)}</td>
                 <td className="col-grow">
                   <div className="flex flex-wrap gap-1">
                     {(q.members ?? []).map((m) => {
@@ -274,10 +307,10 @@ export function QueuesPage() {
                           pending={actions.isPending(`pause:${q.id}:${m.extensionId}`)}
                           onClick={() =>
                             void actions.run(`pause:${q.id}:${m.extensionId}`, () =>
-                              pauseMember(q.id, m.extensionId, !m.paused).catch((e) => toast.error(String(e))),
+                              pauseMember(q.id, m.extensionId, !m.paused).catch((e: Error) => toast.error(e.message)),
                             )
                           }
-                          title={`penalty ${m.penalty ?? 0}`}
+                          title={`${tr("Penalty")} ${m.penalty ?? 0}`}
                         >
                           {ext?.number ?? "?"}
                           {(m.penalty ?? 0) > 0 ? ` p${m.penalty}` : ""}
@@ -287,7 +320,7 @@ export function QueuesPage() {
                     })}
                   </div>
                 </td>
-                <td>{q.callbackEnabled ? "on" : "off"}</td>
+                <td>{q.callbackEnabled ? tr("On") : tr("Off")}</td>
                 <td className="col-actions">
                   <span className="btn-icon-row">
                     <IconBtn icon={Pencil} label={tr("Edit")} onClick={() => startEdit(q)} />
@@ -298,7 +331,9 @@ export function QueuesPage() {
                       pending={remove.isPending && remove.variables === q.id}
                       onClick={() => {
                         if (remove.isPending && remove.variables === q.id) return;
-                        remove.mutate(q.id);
+                        confirmDelete(tr("queue {{v0}} — {{v1}}", { v0: q.number, v1: q.name }), () =>
+                          remove.mutate(q.id),
+                        );
                       }}
                     />
                   </span>
@@ -307,7 +342,9 @@ export function QueuesPage() {
             ))}
           </tbody>
         </table>
+        )}
       </SectionCard>
+      {deleteDialog}
       <Modal
         open={formOpen}
         onOpenChange={(next) => {
@@ -321,6 +358,11 @@ export function QueuesPage() {
           onSubmit={(e) => {
             e.preventDefault();
             if (editId ? saveEdit.isPending : create.isPending) return;
+            const problem = formError();
+            if (problem) {
+              toast.error(problem);
+              return;
+            }
             if (editId) saveEdit.mutate();
             else create.mutate();
           }}
@@ -348,12 +390,13 @@ export function QueuesPage() {
             className="w-[10rem]"
             value={strategy}
             onValueChange={setStrategy}
-            options={STRATEGIES.map((s) => ({ value: s, label: s }))}
+            options={STRATEGIES.map((s) => ({ value: s.value, label: tr(s.label) }))}
           />
           <TextField
             label={tr("Max wait (s)")}
             className="w-[7rem]"
             type="number"
+            min={0}
             value={maxWait}
             onChange={(e) => setMaxWait(Number(e.target.value))}
           />
@@ -415,7 +458,7 @@ export function QueuesPage() {
             value={mohId}
             onValueChange={setMohId}
             options={[
-              { value: "", label: "default" },
+              { value: "", label: tr("Default") },
               ...(moh.data ?? []).map((m) => ({ value: m.id, label: m.name })),
             ]}
           />

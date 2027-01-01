@@ -93,6 +93,39 @@ describe("RingGroupsPage", () => {
     expect(within(empty).getByText("0")).toBeInTheDocument();
   });
 
+  it("names the strategy in words, and shows one it does not know as stored", async () => {
+    seed([
+      { id: "g1", number: "700", name: "Sales ring", strategy: "ringall" },
+      { id: "g2", number: "701", name: "Desk", strategy: "linear" },
+      { id: "g3", number: "702", name: "Legacy", strategy: "hunt" },
+    ]);
+    renderPage();
+
+    const row = (name: string) => screen.getByText(name).closest("tr") as HTMLElement;
+    await screen.findByText("Sales ring");
+    expect(within(row("Sales ring")).getByText("Ring all at once")).toBeInTheDocument();
+    expect(within(row("Desk")).getByText("Ring one by one, in order")).toBeInTheDocument();
+    expect(within(row("Legacy")).getByText("hunt")).toBeInTheDocument();
+    expect(screen.queryByText("ringall")).toBeNull();
+  });
+
+  it("says the list could not be loaded instead of showing an empty table, and retries", async () => {
+    let fail = true;
+    apiGet.mockImplementation(async (path: string) => {
+      if (path !== "/api/v1/admin/ring-groups") return [];
+      if (fail) throw new Error("boom");
+      return [{ id: "g1", number: "700", name: "Sales ring", strategy: "ringall" }];
+    });
+    renderPage();
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Could not load this list");
+    expect(screen.queryByRole("table")).toBeNull();
+    fail = false;
+    await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Sales ring")).toBeInTheDocument();
+  });
+
   it("creates a linear group with toggled members and refetches", async () => {
     seed([]);
     apiPost.mockResolvedValue({ id: "g9" });
@@ -103,7 +136,7 @@ describe("RingGroupsPage", () => {
     const d = within(await screen.findByRole("dialog"));
     await userEvent.type(d.getByLabelText("extensions.number"), "702");
     await userEvent.type(d.getByLabelText("extensions.name"), "Night");
-    await chooseOption(d.getByLabelText("Strategy"), "linear");
+    await chooseOption(d.getByLabelText("Strategy"), "Ring one by one, in order");
     await userEvent.click(d.getByRole("checkbox", { name: "201" }));
     await userEvent.click(d.getByRole("checkbox", { name: "202" }));
     await userEvent.click(d.getByRole("checkbox", { name: "201" }));
@@ -118,7 +151,7 @@ describe("RingGroupsPage", () => {
         memberIds: ["e2"],
       }),
     );
-    expect(toastSuccess).toHaveBeenCalledWith("Created");
+    expect(toastSuccess).toHaveBeenCalledWith("Ring group created");
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     await waitFor(() => expect(groupCalls()).toBeGreaterThan(before));
   });
@@ -159,7 +192,7 @@ describe("RingGroupsPage", () => {
         memberIds: ["e2"],
       }),
     );
-    expect(toastSuccess).toHaveBeenCalledWith("Saved");
+    expect(toastSuccess).toHaveBeenCalledWith("Ring group saved");
   });
 
   // Regression: save had no onError either.
@@ -190,7 +223,7 @@ describe("RingGroupsPage", () => {
     expect(d.getByLabelText("extensions.number")).toHaveValue("");
     expect(d.getByLabelText("extensions.number")).not.toBeDisabled();
     expect(d.getByRole("checkbox", { name: "201" })).not.toBeChecked();
-    expect(d.getByLabelText("Strategy")).toHaveTextContent("ringall");
+    expect(d.getByLabelText("Strategy")).toHaveTextContent("Ring all at once");
 
     // Escape also resets and closes.
     await userEvent.keyboard("{Escape}");
@@ -214,17 +247,36 @@ describe("RingGroupsPage", () => {
     expect(apiPost).toHaveBeenCalledTimes(1);
   });
 
-  it("deletes a group and refetches, and toasts a failed delete", async () => {
+  it("asks before deleting, naming the group, and deletes nothing when cancelled", async () => {
     seed([{ id: "g1", number: "700", name: "Sales ring", strategy: "ringall", memberIds: [] }]);
-    apiDelete.mockResolvedValueOnce({}).mockRejectedValueOnce(new Error("in use"));
     renderPage();
 
-    const btn = await screen.findByRole("button", { name: "common.delete" });
-    await userEvent.click(btn);
+    await userEvent.click(await screen.findByRole("button", { name: "common.delete" }));
+    const confirm = await screen.findByRole("alertdialog");
+    expect(confirm).toHaveTextContent("Delete ring group 700 — Sales ring?");
+    await userEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(apiDelete).not.toHaveBeenCalled();
+  });
+
+  it("deletes a confirmed group, says so and refetches; a refusal shows the server's message", async () => {
+    seed([{ id: "g1", number: "700", name: "Sales ring", strategy: "ringall", memberIds: [] }]);
+    apiDelete.mockResolvedValueOnce({}).mockRejectedValueOnce(new Error("Ring group is used by route 7001"));
+    renderPage();
+
+    const confirmDelete = async () => {
+      await userEvent.click(await screen.findByRole("button", { name: "common.delete" }));
+      await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Delete" }));
+    };
+    await confirmDelete();
     await waitFor(() => expect(apiDelete).toHaveBeenCalledWith("/api/v1/admin/ring-groups/g1"));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Ring group deleted"));
     await waitFor(() => expect(groupCalls()).toBe(2));
 
-    await userEvent.click(await screen.findByRole("button", { name: "common.delete" }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Error: in use"));
+    await confirmDelete();
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Ring group is used by route 7001"));
+    expect(toastSuccess).toHaveBeenCalledTimes(1);
+    // The list is read again after a refusal too: the row may already be gone.
+    await waitFor(() => expect(groupCalls()).toBe(3));
   });
 });

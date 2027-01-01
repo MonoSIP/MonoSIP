@@ -350,8 +350,11 @@ describe("flow import", () => {
 
     const res = await post(`/api/v1/admin/flows/${id}/import`, {
       draftJson: {
-        nodes: [{ id: "start", type: "start", position: { x: 0, y: 0 }, data: {} }],
-        edges: [],
+        nodes: [
+          { id: "start", type: "start", position: { x: 0, y: 0 }, data: {} },
+          { id: "end", type: "hangup", position: { x: 0, y: 100 }, data: {} },
+        ],
+        edges: [{ id: "e1", source: "start", target: "end" }],
         variables: ["caller"],
       },
       name: "Imported",
@@ -360,7 +363,7 @@ describe("flow import", () => {
 
     const [row] = await db.select().from(flows).where(eq(flows.id, id));
     expect(row?.name).toBe("Imported");
-    expect((row?.draftJson as { nodes: unknown[] }).nodes).toHaveLength(1);
+    expect((row?.draftJson as { nodes: unknown[] }).nodes).toHaveLength(2);
   });
 
   it("rejects an invalid draft with 400 and the validation errors", async () => {

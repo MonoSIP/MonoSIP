@@ -304,20 +304,20 @@ describe("PhonePage transfer panel", () => {
   async function openPanel() {
     await enterCall();
     await userEvent.click(screen.getByRole("button", { name: "portal.transfer" }));
-    return screen.findByPlaceholderText("Transfer to extension…");
+    return screen.findByPlaceholderText("portal.xferPlaceholder");
   }
 
   it("keeps Blind and Consult disabled until a target is entered", async () => {
     const input = await openPanel();
 
-    expect(screen.getByRole("button", { name: "Blind" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Consult" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "portal.xferBlind" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "portal.xferConsult" })).toBeDisabled();
 
     await userEvent.type(input, "205");
 
     expect(input).toHaveValue("205");
-    expect(screen.getByRole("button", { name: "Blind" })).toBeEnabled();
-    expect(screen.getByRole("button", { name: "Consult" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "portal.xferBlind" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "portal.xferConsult" })).toBeEnabled();
   });
 
   it("strips characters that are not dialable", async () => {
@@ -330,12 +330,12 @@ describe("PhonePage transfer panel", () => {
     const input = await openPanel();
     await userEvent.type(input, "205");
 
-    await userEvent.click(screen.getByRole("button", { name: "Blind" }));
+    await userEvent.click(screen.getByRole("button", { name: "portal.xferBlind" }));
 
     expect(SoftphoneMock.last.transfer).toHaveBeenCalledWith("205", "sip.example");
-    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Transferred to 205"));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("portal.xferDone"));
     // Panel closed and the page dropped back to the not-in-call layout.
-    expect(screen.queryByPlaceholderText("Transfer to extension…")).not.toBeInTheDocument();
+    expect(screen.queryByPlaceholderText("portal.xferPlaceholder")).not.toBeInTheDocument();
     expect(await screen.findByRole("button", { name: "portal.dial" })).toBeInTheDocument();
   });
 
@@ -344,22 +344,22 @@ describe("PhonePage transfer panel", () => {
     await userEvent.type(input, "205");
     SoftphoneMock.last.transfer.mockRejectedValueOnce(new Error("transfer refused"));
 
-    await userEvent.click(screen.getByRole("button", { name: "Blind" }));
+    await userEvent.click(screen.getByRole("button", { name: "portal.xferBlind" }));
 
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("transfer refused"));
     expect(toastSuccess).not.toHaveBeenCalled();
-    expect(screen.getByPlaceholderText("Transfer to extension…")).toBeInTheDocument();
+    expect(screen.getByPlaceholderText("portal.xferPlaceholder")).toBeInTheDocument();
   });
 
   it("starts a consult and keeps the call up", async () => {
     const input = await openPanel();
     await userEvent.type(input, "205");
 
-    await userEvent.click(screen.getByRole("button", { name: "Consult" }));
+    await userEvent.click(screen.getByRole("button", { name: "portal.xferConsult" }));
 
     expect(SoftphoneMock.last.startConsult).toHaveBeenCalledWith("205", "sip.example");
     await waitFor(() =>
-      expect(toastMessage).toHaveBeenCalledWith("Consult ringing — Complete when answered"),
+      expect(toastMessage).toHaveBeenCalledWith("portal.xferConsultRinging"),
     );
     // A consult is mid-call, so the in-call layout stays.
     expect(screen.getByRole("button", { name: "portal.mute" })).toBeInTheDocument();
@@ -370,18 +370,18 @@ describe("PhonePage transfer panel", () => {
     await userEvent.type(input, "205");
     SoftphoneMock.last.startConsult.mockRejectedValueOnce(new Error("no answer"));
 
-    await userEvent.click(screen.getByRole("button", { name: "Consult" }));
+    await userEvent.click(screen.getByRole("button", { name: "portal.xferConsult" }));
 
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("no answer"));
   });
 
   it("completes an attended transfer and leaves the call", async () => {
     await openPanel();
-    await userEvent.click(screen.getByRole("button", { name: "Complete" }));
+    await userEvent.click(screen.getByRole("button", { name: "portal.xferComplete" }));
 
     expect(SoftphoneMock.last.completeConsultTransfer).toHaveBeenCalled();
-    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Attended transfer done"));
-    expect(screen.queryByPlaceholderText("Transfer to extension…")).not.toBeInTheDocument();
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("portal.xferAttendedDone"));
+    expect(screen.queryByPlaceholderText("portal.xferPlaceholder")).not.toBeInTheDocument();
     expect(await screen.findByRole("button", { name: "portal.dial" })).toBeInTheDocument();
   });
 
@@ -390,10 +390,10 @@ describe("PhonePage transfer panel", () => {
     await userEvent.click(screen.getByRole("button", { name: "portal.hold" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "portal.hold" })).toHaveClass("btn-primary"));
 
-    await userEvent.click(screen.getByRole("button", { name: "Cancel consult" }));
+    await userEvent.click(screen.getByRole("button", { name: "portal.xferCancelConsult" }));
 
     expect(SoftphoneMock.last.cancelConsult).toHaveBeenCalled();
-    await waitFor(() => expect(toastMessage).toHaveBeenCalledWith("Consult cancelled"));
+    await waitFor(() => expect(toastMessage).toHaveBeenCalledWith("portal.xferConsultCancelled"));
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "portal.hold" })).not.toHaveClass("btn-primary"),
     );

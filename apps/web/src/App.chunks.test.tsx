@@ -7,6 +7,7 @@ const h = vi.hoisted(() => {
   return {
     failing,
     api: { get: vi.fn(async (_p: string): Promise<unknown> => ({})) },
+    lost: { fn: null as (() => void) | null },
   };
 });
 
@@ -22,7 +23,7 @@ async function stub(name: string) {
   return { [name]: Comp };
 }
 
-vi.mock("./lib/api", () => ({ api: h.api }));
+vi.mock("./lib/api", () => ({ api: h.api, onSessionLost: (fn: (() => void) | null) => (h.lost.fn = fn) }));
 vi.mock("./pages/LoginPage", async () => stub("LoginPage"));
 vi.mock("./layouts/AdminLayout", async () => stub("AdminLayout"));
 vi.mock("./layouts/PortalLayout", async () => stub("PortalLayout"));

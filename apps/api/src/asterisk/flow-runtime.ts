@@ -1,3 +1,5 @@
+import { cdrSetTrunk } from "../lib/cdr-trunk.js";
+import { mohSectionName } from "../lib/moh-class.js";
 import type { FlowJson } from "@monosip/shared";
 import { SettingsSchema } from "@monosip/shared";
 import { and, desc, eq, gte, inArray } from "drizzle-orm";
@@ -178,15 +180,15 @@ function resolveTtsVoice(
 async function transferHoldClass(): Promise<string> {
   try {
     const rows = await db.select().from(mohClasses);
-    const usable = rows.filter(
-      (r) => Array.isArray(r.files) && r.files.length > 0 && !/[\r\n;]/.test(r.name),
-    );
+    const usable = rows.filter((r) => Array.isArray(r.files) && r.files.length > 0);
     const [srow] = await db.select().from(settings).limit(1);
     const chosen = String(
       (srow?.data as { holdMusicClass?: string } | null | undefined)?.holdMusicClass ?? "",
     ).trim();
-    if (chosen && usable.some((r) => r.name === chosen)) return chosen;
-    return (usable.find((r) => r.name === "default") ?? usable[0])?.name ?? "default";
+    // Asterisk knows a class by its section name, which differs from the display
+    // name when that name is not safe to write into the configuration.
+    if (chosen && usable.some((r) => r.name === chosen)) return mohSectionName(chosen);
+    return mohSectionName((usable.find((r) => r.name === "default") ?? usable[0])?.name ?? "default");
   } catch {
     return "default";
   }
@@ -1103,6 +1105,8 @@ export async function handleOutbound(channelId: string, dialed: string, caller: 
     await ari.setChannelVar(channelId, "MONOSIP_TRUNK_FALLBACK", route.fallbackEndpoints.join("&"));
   }
   await rememberLastDial();
+  // The trunk tried first; the dialplan reports the one that carried the call after a failover.
+  await cdrSetTrunk(channelId, route.trunkEndpoint);
   // Dialplan: Dial(PJSIP/num@trunk) then /internal/cdr with real ANSWEREDTIME
   await cdrAnswered(channelId);
   await ari.redirect(channelId, `${route.trunkEndpoint}_${route.dialNumber}`, "monosip-trunk-dial");
@@ -1129,7 +1133,7 @@ export function attachFlowRuntime(): void {
 
   ari.on("stasisStart", (ev: {
     application: string;
-    channel: { id: string; caller?: { number?: string } };
+    channel: { id: string; name?: string; caller?: { number?: string } };
     args?: string[];
   }) => {
     setTimeout(() => {
@@ -1212,6 +1216,7 @@ export function attachFlowRuntime(): void {
               callee: vars.did,
               did: vars.did,
             });
+            await cdrSetTrunk(channelId, ev.channel.name);
 
             try {
               const [row] = await db.select().from(settings).limit(1);

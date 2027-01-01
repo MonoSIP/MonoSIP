@@ -94,6 +94,10 @@ async function emitCallEndedOnce(
  * Open (or resume) a CDR keyed by Asterisk UNIQUEID / ARI channel id.
  * Idempotent: retries and concurrent starts never create a second row for the
  * same callId (advisory lock + UNIQUE(call_id)).
+ *
+ * Never throws into the call path. Resolves false when no row could be stored
+ * for this call, so a caller that reports to someone (the dialplan hook) can
+ * say the record was lost instead of answering success.
  */
 export async function cdrStart(opts: {
   callId: string;
@@ -104,10 +108,10 @@ export async function cdrStart(opts: {
   extensionNumber?: string;
   queueNumber?: string;
   dndFlag?: boolean;
-}): Promise<void> {
+}): Promise<boolean> {
   if (open.has(opts.callId)) {
     cdrMetrics.startExisting++;
-    return;
+    return true;
   }
 
   let dndFlag = !!opts.dndFlag;
@@ -169,6 +173,7 @@ export async function cdrStart(opts: {
       });
       cdrMetrics.startOk++;
     });
+    return true;
   } catch (e) {
     cdrMetrics.startErrors++;
     console.warn("[cdr] start failed", (e as Error).message);
@@ -182,8 +187,10 @@ export async function cdrStart(opts: {
         hydrateOpenFromRow(opts.callId, row, opts);
         cdrMetrics.startRaceRecovered++;
       }
+      // A concurrent start won the race: the call has its row after all.
+      return !!row;
     } catch {
-      /* ignore */
+      return false;
     }
   }
 }
@@ -230,6 +237,17 @@ export async function cdrAnswered(callId: string): Promise<void> {
   } catch {
     /* ignore */
   }
+}
+
+/**
+ * A call that ran for `secs` seconds cannot have begun later than `secs` before
+ * it ended. The dialplan hook creates and answers its row at hang-up, so those
+ * stamps are the hang-up time; pull them back to where the measured duration
+ * puts them. Half a second of slack keeps a genuine stamp (rounded seconds).
+ */
+function notLaterThan(at: Date | null | undefined, ended: Date, secs: number): Date {
+  const latest = ended.getTime() - secs * 1000;
+  return !at || at.getTime() > latest + 500 ? new Date(latest) : at;
 }
 
 /** Dialplan often posts duration=0 when CDR(duration) is empty; treat 0 as absent. */
@@ -289,7 +307,10 @@ export async function cdrEnd(
           if (fixedDur > 0) {
             await tx
               .update(cdr)
-              .set({ duration: fixedDur })
+              .set({
+                duration: fixedDur,
+                startedAt: notLaterThan(row.startedAt, row.endedAt, fixedDur),
+              })
               .where(and(eq(cdr.id, row.id), eq(cdr.callId, callId)));
             cdrMetrics.endEnriched++;
             return;
@@ -318,7 +339,8 @@ export async function cdrEnd(
             billsec: enrichBill,
             duration: enrichDur,
             disposition: disposition ?? row.disposition ?? "ANSWERED",
-            ...(row.answeredAt ? {} : { answeredAt: endedAt }),
+            startedAt: notLaterThan(row.startedAt, row.endedAt, enrichDur),
+            answeredAt: notLaterThan(row.answeredAt, row.endedAt, enrichBill),
           })
           .where(and(eq(cdr.id, row.id), eq(cdr.callId, callId)));
         cdrMetrics.endEnriched++;
@@ -341,12 +363,18 @@ export async function cdrEnd(
         direction = row.direction;
       }
 
+      // Durations measured by the dialplan are the only timing the hang-up
+      // hook has: without this every such call is filed at its end time.
+      const measured = positiveSec(overrides?.duration) ?? positiveSec(overrides?.billsec);
+      const talked = positiveSec(overrides?.billsec);
       await tx
         .update(cdr)
         .set({
           endedAt,
           duration,
           billsec,
+          ...(measured ? { startedAt: notLaterThan(row.startedAt, endedAt, duration) } : {}),
+          ...(talked ? { answeredAt: notLaterThan(answeredAt, endedAt, talked) } : {}),
           disposition:
             disposition ?? (answeredAt || billsec > 0 ? "ANSWERED" : "NOANSWER"),
         })

@@ -3,6 +3,8 @@
  * Thresholds come from Settings when callers pass them.
  */
 
+import { ipInRange } from "./ip-match.js";
+
 type FailRow = { count: number; until: number };
 
 const fails = new Map<string, FailRow>();
@@ -41,8 +43,12 @@ export function recordLoginFailure(
   return { banned: row.count >= maxRetry, count: row.count };
 }
 
-export function clearLoginFailures(ip: string) {
-  fails.delete(ip);
+/** Forget the failures of one address, or of every address inside a CIDR. */
+export function clearLoginFailures(ipOrCidr: string) {
+  fails.delete(ipOrCidr);
+  for (const ip of fails.keys()) {
+    if (ipInRange(ip, ipOrCidr)) fails.delete(ip);
+  }
 }
 
 /** Snapshot of currently banned IPs (for panel). */

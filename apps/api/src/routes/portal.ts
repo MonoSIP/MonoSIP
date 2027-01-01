@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { and, desc, eq, inArray, or } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, or } from "drizzle-orm";
 import { z } from "zod";
 import { ExtensionPasswordSchema, ForwardingRuleSchema } from "@monosip/shared";
 import { db } from "../db/client.js";
@@ -10,17 +10,20 @@ import {
   missedCalls,
   recordingAccessLog,
   recordings,
+  sessions,
   voicemails,
 } from "../db/schema.js";
-import { requireExtension } from "../lib/auth.js";
-import { decrypt, encrypt, scryptHash } from "../lib/crypto.js";
+import { getSessionToken, requireExtension } from "../lib/auth.js";
+import { decrypt, encrypt, scryptHash, scryptVerify } from "../lib/crypto.js";
+import { sendBufferWithRange, sendFileWithRange } from "../lib/range-stream.js";
+import { closeSocketsForSession } from "./ws.js";
+import { forwardingRulesError } from "../lib/forwarding-rules.js";
 import { config } from "../config.js";
 import { browserWebsocketUrl, clientIsHttps } from "../lib/public-identity.js";
 import { ari } from "../asterisk/ari.js";
-import { createReadStream, existsSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { unlink } from "node:fs/promises";
 import path from "node:path";
-import { Readable } from "node:stream";
 import { importMailboxFiles, voicemailGreetingMediaId } from "../lib/voicemail-inbox.js";
 import { audioContentType } from "../lib/audio-mime.js";
 
@@ -165,7 +168,8 @@ export async function portalRoutes(app: FastifyInstance) {
       .limit(200);
     return all
       .filter((r) => (r.duration ?? 0) > 0)
-      .map((r) => {
+      .map(({ filePath: _serverPath, ...r }) => {
+        // Where the file lives on the PBX is not the portal user's business.
         const party = parties.get(r.callId);
         return { ...r, caller: party?.caller ?? null, callee: party?.callee ?? null };
       });
@@ -199,7 +203,6 @@ export async function portalRoutes(app: FastifyInstance) {
       )
       .limit(1);
     if (!owned) return reply.code(404).send({ error: "Not found" });
-    const { statSync } = await import("node:fs");
     const st = statSync(rec.filePath);
     if (st.size < 128) return reply.code(404).send({ error: "Recording file is empty" });
     await db.insert(recordingAccessLog).values({
@@ -210,9 +213,7 @@ export async function portalRoutes(app: FastifyInstance) {
     });
     reply.header("content-type", audioContentType(rec.filePath));
     reply.header("content-disposition", "inline");
-    reply.header("content-length", String(st.size));
-    reply.header("accept-ranges", "bytes");
-    return reply.send(createReadStream(rec.filePath));
+    return sendFileWithRange(reply, req.headers.range, rec.filePath, st.size);
   });
 
   app.get("/api/v1/me/voicemails", async (req, reply) => {
@@ -224,11 +225,12 @@ export async function portalRoutes(app: FastifyInstance) {
     } catch (err) {
       req.log.warn({ err }, "voicemail import failed");
     }
-    return db
+    const rows = await db
       .select()
       .from(voicemails)
       .where(eq(voicemails.extensionId, a.id))
       .orderBy(desc(voicemails.at));
+    return rows.map(({ filePath: _serverPath, ...vm }) => vm);
   });
 
   app.patch("/api/v1/me/voicemails/:id", async (req, reply) => {
@@ -238,10 +240,13 @@ export async function portalRoutes(app: FastifyInstance) {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: "Not found" });
     const body = z.object({ read: z.boolean() }).parse(req.body);
-    await db
+    const [row] = await db
       .update(voicemails)
       .set({ read: body.read })
-      .where(and(eq(voicemails.id, id), eq(voicemails.extensionId, a.id)));
+      .where(and(eq(voicemails.id, id), eq(voicemails.extensionId, a.id)))
+      .returning({ id: voicemails.id });
+    // Someone else's message (or none) was not changed: say so.
+    if (!row) return reply.code(404).send({ error: "Not found" });
     return { ok: true };
   });
 
@@ -258,13 +263,16 @@ export async function portalRoutes(app: FastifyInstance) {
     if (!vm || !existsSync(vm.filePath)) return reply.code(404).send({ error: "Not found" });
     if (statSync(vm.filePath).size < 128) return reply.code(404).send({ error: "Recording file is empty" });
     const { browserWavBytes } = await import("../lib/recording-files.js");
-    const body = await browserWavBytes(vm.filePath);
+    // A listener who gives up must not leave the conversion running.
+    const gone = new AbortController();
+    const onClose = () => gone.abort();
+    reply.raw.once("close", onClose);
+    const body = await browserWavBytes(vm.filePath, gone.signal);
+    reply.raw.off("close", onClose);
     if (body.length < 128) return reply.code(404).send({ error: "Recording file is empty" });
     reply.header("content-type", "audio/wav");
-    reply.header("content-length", String(body.length));
-    reply.header("accept-ranges", "bytes");
     reply.header("cache-control", "private, max-age=60");
-    return reply.send(Readable.from(body));
+    return sendBufferWithRange(reply, req.headers.range, body);
   });
 
   app.delete("/api/v1/me/voicemails/:id", async (req, reply) => {
@@ -303,6 +311,8 @@ export async function portalRoutes(app: FastifyInstance) {
     if (rules.some((r) => r.destType === "external") && !extRow?.mobileForwardAllowed) {
       return reply.code(403).send({ error: "Mobile/external forward not allowed for this extension" });
     }
+    const problem = await forwardingRulesError(a.id, rules, "Cannot forward calls to your own extension");
+    if (problem) return reply.code(400).send({ error: problem });
     await db.delete(extensionForwarding).where(eq(extensionForwarding.extensionId, a.id));
     if (rules.length) {
       await db.insert(extensionForwarding).values(
@@ -396,12 +406,33 @@ export async function portalRoutes(app: FastifyInstance) {
     const actor = await requireExtension(req, reply);
     if (!actor) return;
     const a = actor as { id: string };
-    const body = z.object({ password: ExtensionPasswordSchema }).parse(req.body);
+    const body = z
+      .object({ currentPassword: z.string().min(1), password: ExtensionPasswordSchema })
+      .parse(req.body);
+    // A session alone must not be enough: whoever holds a stolen or unattended
+    // one could otherwise take the account (and its SIP secret) over for good.
+    const [ext] = await db.select().from(extensions).where(eq(extensions.id, a.id)).limit(1);
+    if (!ext?.portalPasswordHash || !scryptVerify(body.currentPassword, ext.portalPasswordHash)) {
+      return reply.code(403).send({ error: "Current password is incorrect" });
+    }
     // Same password for the portal and SIP (see admin-extensions.ts)
     await db
       .update(extensions)
       .set({ portalPasswordHash: scryptHash(body.password), sipSecretEnc: encrypt(body.password) })
       .where(eq(extensions.id, a.id));
+    // Changing the password is how a user locks others out: every other
+    // session of this extension ends now, and so do its live sockets.
+    const ended = await db
+      .delete(sessions)
+      .where(
+        and(
+          eq(sessions.actorType, "extension"),
+          eq(sessions.actorId, a.id),
+          ne(sessions.token, getSessionToken(req) as string),
+        ),
+      )
+      .returning({ token: sessions.token });
+    for (const s of ended) closeSocketsForSession(s.token);
     const { tryReloadAsterisk } = await import("../asterisk/config-writer.js");
     await tryReloadAsterisk();
     return { ok: true };

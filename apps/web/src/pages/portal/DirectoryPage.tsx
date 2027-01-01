@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { BookUser, User } from "lucide-react";
 import { api } from "../../lib/api";
 import { Button, PageHeader, SectionCard } from "../../components/ui";
+import { LoadError } from "../../components/feedback";
 
 export function DirectoryPage() {
   const { t } = useTranslation();
@@ -20,7 +21,10 @@ export function DirectoryPage() {
   return (
     <div className="space-y-4">
       <PageHeader icon={BookUser} title={t("nav.directory")} tone="cyan" />
-      {list.isFetched && (list.data ?? []).length === 0 ? (
+      {list.isError ? (
+        // A failed request is not an empty directory: say so and offer another try.
+        <LoadError onRetry={() => void list.refetch()} />
+      ) : list.isSuccess && list.data.length === 0 ? (
         <div className="vm-empty" role="status">
           <span className="vm-empty-mark" aria-hidden="true">
             <BookUser size={22} strokeWidth={2.25} />
@@ -33,7 +37,7 @@ export function DirectoryPage() {
           <p>{t("portal.directoryEmpty")}</p>
         </div>
       ) : (list.data ?? []).length === 0 ? null : (
-        <SectionCard title="Extensions" icon={BookUser} tone="cyan">
+        <SectionCard title={t("portal.directoryTitle")} icon={BookUser} tone="cyan">
           <div className="grid gap-2">
             {list.data?.map((p) => (
               <div
@@ -46,7 +50,7 @@ export function DirectoryPage() {
                 </div>
                 <div className="flex items-center gap-2">
                   <span className={`badge ${p.dnd || p.state === "dnd" ? "badge-warn" : "badge-ok"}`}>
-                    {p.dnd ? "DND" : p.state}
+                    {t(`portal.presence.${p.dnd ? "dnd" : p.state}`, { defaultValue: p.state })}
                   </span>
                   <Button
                     variant="solid"

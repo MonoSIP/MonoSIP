@@ -231,7 +231,7 @@ describe("DestPicker", () => {
     api.get.mockImplementation(() => new Promise(() => {}));
     const onChange = vi.fn();
     render(withQuery(<DestPicker destType="queue" destId="801" onChange={onChange} />));
-    expect(screen.getByPlaceholderText("id")).toHaveValue("801");
+    expect(screen.getByPlaceholderText("Number or ID")).toHaveValue("801");
     await userEvent.click(screen.getByRole("combobox"));
     await userEvent.click(await screen.findByRole("option", { name: "Schedule" }));
     expect(onChange).toHaveBeenCalledWith("schedule", null);

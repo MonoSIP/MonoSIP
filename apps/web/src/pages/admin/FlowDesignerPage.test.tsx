@@ -77,6 +77,14 @@ vi.mock("./flow/FlowNodes", async (importOriginal) => {
 });
 
 import { FlowDesignerPage, leftCornerFlowPosition } from "./FlowDesignerPage";
+import i18n from "../../i18n";
+
+/** Publish asks the validator first; answer both calls. */
+function publishAnswers(published: { version: number }) {
+  apiPost.mockImplementation(async (path: string) =>
+    path.endsWith("/validate") ? { ok: true, errors: [] } : published,
+  );
+}
 
 type RawNode = { id: string; type?: string; position?: { x: number; y: number }; data?: Record<string, unknown> };
 type RawEdge = { id: string; source: string; target: string; sourceHandle?: string | null; label?: string };
@@ -211,7 +219,7 @@ describe("loading", () => {
       return [];
     });
     renderDesigner();
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Error: gone"));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("gone"));
     expect(await screen.findByRole("alert")).toHaveTextContent("Could not load the flow: gone");
     expect(screen.queryByText("common.loading")).not.toBeInTheDocument();
   });
@@ -299,11 +307,28 @@ describe("save", () => {
     expect(toastSuccess).toHaveBeenCalledWith("Saved");
   });
 
-  it("sends no name when the field is blank", async () => {
+  it("refuses to save a flow without a name", async () => {
+    // Regression: a blank name was dropped from the request and the toast said "Saved".
     await ready();
-    await userEvent.clear(screen.getByDisplayValue("Main IVR"));
-    await savedDraft();
-    expect(apiPatch).toHaveBeenCalledWith("/api/v1/admin/flows/f1", { name: undefined, extensionNumber: "900" });
+    const name = screen.getByDisplayValue("Main IVR");
+    await userEvent.clear(name);
+    await userEvent.type(name, "  ");
+    await userEvent.click(screen.getByRole("button", { name: "common.save" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Enter a name for the flow"));
+    expect(apiPatch).not.toHaveBeenCalled();
+    expect(apiPut).not.toHaveBeenCalled();
+    expect(toastSuccess).not.toHaveBeenCalled();
+  });
+
+  it("says the save toast in Turkish", async () => {
+    await i18n.changeLanguage("tr");
+    try {
+      await ready();
+      await savedDraft();
+      expect(toastSuccess).toHaveBeenCalledWith("Kaydedildi — denemek için softphone'dan 900 numarasını arayın");
+    } finally {
+      await i18n.changeLanguage("en");
+    }
   });
 
   it("keeps only digits in the extension and refuses a 1-digit one", async () => {
@@ -322,7 +347,7 @@ describe("save", () => {
     apiPatch.mockRejectedValue(new Error("conflict"));
     await ready();
     await userEvent.click(screen.getByRole("button", { name: "common.save" }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Error: conflict"));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("conflict"));
   });
 });
 
@@ -340,11 +365,11 @@ describe("validate, publish and rollback", () => {
 
     apiPost.mockRejectedValueOnce(new Error("offline"));
     await userEvent.click(screen.getByRole("button", { name: "flows.validate" }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Error: offline"));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("offline"));
   });
 
   it("saves, publishes and refreshes the version list", async () => {
-    apiPost.mockResolvedValue({ version: 3 });
+    publishAnswers({ version: 3 });
     await ready();
     versions = [{ id: "v3", version: 3, publishedAt: "2026-01-01" }];
     await userEvent.click(screen.getByRole("button", { name: "flows.publish" }));
@@ -367,11 +392,26 @@ describe("validate, publish and rollback", () => {
     expect(apiPost).not.toHaveBeenCalled();
   });
 
-  it("reports a failed publish", async () => {
-    apiPost.mockRejectedValue(new Error("invalid flow"));
+  it("shows the validator's problems instead of publishing an invalid flow", async () => {
+    // Regression: the refused publish only said "Error: Request failed".
+    apiPost.mockImplementation(async (path: string) =>
+      path.endsWith("/validate") ? { ok: false, errors: ["menu1: exit 1 leads nowhere", "No hangup"] } : { version: 9 },
+    );
     await ready();
     await userEvent.click(screen.getByRole("button", { name: "flows.publish" }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Error: invalid flow"));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("menu1: exit 1 leads nowhere; No hangup"));
+    expect(apiPost).not.toHaveBeenCalledWith("/api/v1/admin/flows/f1/publish");
+    expect(toastSuccess).not.toHaveBeenCalledWith("Published v9");
+  });
+
+  it("reports a failed publish", async () => {
+    apiPost.mockImplementation(async (path: string) => {
+      if (path.endsWith("/validate")) return { ok: true, errors: [] };
+      throw new Error("invalid flow");
+    });
+    await ready();
+    await userEvent.click(screen.getByRole("button", { name: "flows.publish" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("invalid flow"));
   });
 
   it("rolls back to a version and reloads the draft", async () => {
@@ -426,7 +466,8 @@ describe("palette and node settings", () => {
     expect(added.type).toBe("wait");
     expect(added.id).toMatch(/^wait-\d+$/);
     // Placed at the top-left of the current viewport.
-    expect(added.position).toEqual({ x: (32 + 100) / 2, y: 16 });
+    // The corner itself is covered by the start node, so the first free row below it.
+    expect(added.position).toEqual({ x: (32 + 100) / 2, y: 16 + 134 });
     expect(added.data).toEqual({ seconds: 42, moh: "", label: "Pause" });
   });
 
@@ -440,8 +481,23 @@ describe("palette and node settings", () => {
     const saved = await savedDraft();
     const [a, b] = saved.nodes.slice(-2);
     // The corner holds the start node, so both step down the left edge.
-    expect(a.position).toEqual({ x: 32, y: 168 });
-    expect(b.position).toEqual({ x: 32, y: 304 });
+    expect(a.position).toEqual({ x: 32, y: 166 });
+    expect(b.position).toEqual({ x: 32, y: 300 });
+  });
+
+  it("steps past a node as tall as the canvas measured it", async () => {
+    // Regression: only the node's corner was known, so a new node landed on the body of a tall one.
+    await ready();
+    act(() =>
+      rf.props?.onNodesChange?.([
+        { type: "dimensions", id: "start", dimensions: { width: 200, height: 400 }, setAttributes: true },
+      ] as never),
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Hangup" }));
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    const saved = await savedDraft();
+    expect(saved.nodes.at(-1)!.position).toEqual({ x: 32, y: 434 });
   });
 
   it("renders a palette chip for every node type", async () => {
@@ -720,7 +776,7 @@ describe("simulation", () => {
     apiPost.mockRejectedValue(new Error("boom"));
     await ready();
     await userEvent.click(screen.getByRole("button", { name: "flows.simulate" }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Error: boom"));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("boom"));
     expect(apiPost.mock.calls[0][1]).toMatchObject({ dtmfSequence: ["1", "timeout"], mockApiResponses: undefined });
   });
 });
@@ -754,7 +810,7 @@ describe("export and import", () => {
       throw new Error("denied");
     });
     await userEvent.click(screen.getByRole("button", { name: "Export" }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Error: denied"));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("denied"));
   });
 
   function fileInput() {
@@ -804,9 +860,22 @@ describe("export and import", () => {
     await ready();
     fireEvent.change(fileInput(), { target: { files: [] } });
     expect(apiPost).not.toHaveBeenCalled();
-    pick("not json");
-    await waitFor(() => expect(toastError).toHaveBeenCalled());
+    // Regression: the toast used to carry the JSON parser's own message.
+    pick("{ not json");
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("This is not a MonoSIP flow file"));
+    for (const text of ["null", "[1,2]", "42"]) {
+      toastError.mockClear();
+      pick(text);
+      await waitFor(() => expect(toastError).toHaveBeenCalledWith("This is not a MonoSIP flow file"));
+    }
     expect(apiPost).not.toHaveBeenCalled();
+  });
+
+  it("shows the server's reason when it refuses an import", async () => {
+    apiPost.mockRejectedValue(new Error("Validation failed: draftJson.nodes: Required"));
+    await ready();
+    pick(JSON.stringify({ draftJson: { edges: [] } }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Validation failed: draftJson.nodes: Required"));
   });
 });
 
@@ -852,7 +921,7 @@ describe("edge cases", () => {
     await userEvent.click(screen.getByRole("button", { name: "Queue" }));
     await userEvent.keyboard("{Escape}");
     const saved = await savedDraft();
-    expect(saved.nodes.at(-1)!.position).toEqual({ x: 32, y: 168 });
+    expect(saved.nodes.at(-1)!.position).toEqual({ x: 32, y: 166 });
   });
 
   it("opens settings with empty pick lists while they are still loading", async () => {
@@ -896,19 +965,221 @@ describe("edge cases", () => {
       ]),
     );
     fireEvent.keyDown(document.body, { key: "Backspace", code: "Backspace" });
+    await userEvent.click(await screen.findByRole("button", { name: "common.delete" }));
     await waitFor(() => expect(nodeBox("h1")).toBeNull());
     expect(nodeBox("start")).not.toBeNull();
+  });
+
+  it("asks before the keyboard deletes nodes, like the trash button does", async () => {
+    // Regression: Backspace removed the selected node at once.
+    await ready();
+    act(() => rf.props?.onNodesChange?.([{ type: "select", id: "t1", selected: true }]));
+    fireEvent.keyDown(document.body, { key: "Backspace", code: "Backspace" });
+    let dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("Delete “transfer” from the IVR map?");
+    expect(nodeBox("t1")).not.toBeNull();
+    await userEvent.click(within(dialog).getByRole("button", { name: "common.cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(nodeBox("t1")).not.toBeNull();
+
+    // Several at once: one question, then all of them and their links go.
+    // The canvas only reacts to a fresh press, so the first one is released.
+    fireEvent.keyUp(document.body, { key: "Backspace", code: "Backspace" });
+    act(() => rf.props?.onNodesChange?.([{ type: "select", id: "h1", selected: true }]));
+    fireEvent.keyDown(document.body, { key: "Backspace", code: "Backspace" });
+    dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("Delete 2 nodes from the IVR map?");
+    await userEvent.click(within(dialog).getByRole("button", { name: "common.delete" }));
+    await waitFor(() => expect(nodeBox("t1")).toBeNull());
+    expect(nodeBox("h1")).toBeNull();
+    const saved = await savedDraft();
+    expect(saved.edges.map((e) => e.id)).toEqual(["e1"]);
+  });
+
+  it("deletes a selected connection from the keyboard without asking", async () => {
+    await ready();
+    act(() => rf.props?.onEdgesChange?.([{ type: "select", id: "e4", selected: true }]));
+    fireEvent.keyDown(document.body, { key: "Backspace", code: "Backspace" });
+    await waitFor(() => expect(rf.props!.edges!.some((e) => e.id === "e4")).toBe(false));
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 });
 
 
 describe("leftCornerFlowPosition", () => {
+  const view = { x: 0, y: 0, zoom: 1 };
+  const overlaps = (p: { x: number; y: number }, b: { x: number; y: number; width?: number; height?: number }) =>
+    p.x < b.x + (b.width ?? 220) && b.x < p.x + 220 && p.y < b.y + (b.height ?? 110) && b.y < p.y + 110;
+
   it("treats a non-positive zoom as 1", () => {
     expect(leftCornerFlowPosition({ x: 0, y: 0, zoom: 0 }, [])).toEqual({ x: 32, y: 32 });
   });
 
-  it("returns the corner when the whole left column is taken", () => {
-    const taken = Array.from({ length: 12 }, (_, i) => ({ x: 32, y: 32 + i * 136 }));
-    expect(leftCornerFlowPosition({ x: 0, y: 0, zoom: 1 }, taken)).toEqual({ x: 32, y: 32 });
+  it("never lands on an existing node, whatever its measured size", () => {
+    // Regression: a tall node (menu with many exits) reached into the next fixed step.
+    const tall = { x: 32, y: 32, width: 260, height: 400 };
+    const first = leftCornerFlowPosition(view, [tall]);
+    expect(overlaps(first, tall)).toBe(false);
+    const taken = [tall];
+    for (let i = 0; i < 20; i++) {
+      const p = leftCornerFlowPosition(view, taken);
+      expect(taken.some((b) => overlaps(p, b))).toBe(false);
+      taken.push({ ...p, width: 220, height: 110 });
+    }
+  });
+
+  it("moves to the next column when the left one is full", () => {
+    const column = Array.from({ length: 6 }, (_, i) => ({ x: 32, y: 32 + i * 134 }));
+    expect(leftCornerFlowPosition(view, column)).toEqual({ x: 32 + 244, y: 32 });
+  });
+
+  it("goes below everything when the visible grid is full", () => {
+    const wall = [{ x: -1000, y: -1000, width: 5000, height: 3000 }];
+    expect(leftCornerFlowPosition(view, wall)).toEqual({ x: 32, y: 2024 });
+    // Nodes the canvas has not measured yet count with the assumed height.
+    const grid = Array.from({ length: 48 }, (_, i) => ({ x: 32 + Math.floor(i / 6) * 244, y: 32 + (i % 6) * 134 }));
+    expect(leftCornerFlowPosition(view, grid)).toEqual({ x: 32, y: 32 + 5 * 134 + 110 + 24 });
+  });
+});
+
+describe("dropping a connection on a node", () => {
+  type EndState = Parameters<NonNullable<RfProps["onConnectEnd"]>>[1];
+  const from = (nodeId: string, id: string | null, type = "source") =>
+    ({ isValid: false, fromHandle: { nodeId, id, type } }) as unknown as EndState;
+  const dropOn = (el: Element | null) => {
+    document.elementFromPoint = vi.fn(() => el);
+  };
+  const end = (state: EndState, event: unknown = new MouseEvent("mouseup", { clientX: 5, clientY: 6 })) =>
+    act(() => rf.props?.onConnectEnd?.(event as MouseEvent, state));
+
+  it("connects to the node under the pointer even when its handle was missed", async () => {
+    // Regression: a drop onto a selected node made no edge unless the handle itself was hit.
+    current = draft(baseNodes, []);
+    await ready();
+    act(() => rf.props?.onNodesChange?.([{ type: "select", id: "t1", selected: true }]));
+    dropOn(nodeBox("t1").firstElementChild);
+    end(from("menu1", "1"));
+    expect(document.elementFromPoint).toHaveBeenCalledWith(5, 6);
+    // A touch reports its position differently, and a single-exit handle has no id.
+    dropOn(nodeBox("h1"));
+    end(from("start", null), { changedTouches: [{ clientX: 7, clientY: 8 }] });
+    expect(document.elementFromPoint).toHaveBeenCalledWith(7, 8);
+    const saved = await savedDraft();
+    expect(saved.edges).toEqual([
+      expect.objectContaining({ source: "menu1", sourceHandle: "1", target: "t1" }),
+      expect.objectContaining({ source: "start", target: "h1" }),
+    ]);
+  });
+
+  it("adds nothing for a drop that already connected, or that has no valid target", async () => {
+    current = draft(baseNodes, []);
+    await ready();
+    dropOn(nodeBox("t1"));
+    end({ ...from("menu1", "1"), isValid: true } as EndState);
+    end({ isValid: false, fromHandle: null } as unknown as EndState);
+    end(from("t1", null, "target"));
+    // Onto itself, onto the start node, onto the empty canvas, outside the page.
+    end(from("t1", "busy"));
+    dropOn(nodeBox("start"));
+    end(from("menu1", "1"));
+    dropOn(document.body);
+    end(from("menu1", "1"));
+    dropOn(null);
+    end(from("menu1", "1"));
+    const saved = await savedDraft();
+    expect(saved.edges).toEqual([]);
+  });
+
+  it("gives handles their own layer and the caption a readable color class", async () => {
+    await ready();
+    const handles = nodeBox("menu1").querySelectorAll(".react-flow__handle");
+    expect(handles.length).toBeGreaterThan(1);
+    handles.forEach((h) => expect(h.className).toContain("flow-node-handle"));
+    const caption = nodeBox("start").querySelector(".flow-node-caption")!;
+    expect(caption).toHaveTextContent("Start");
+    expect(caption.className).not.toContain("text-[var(--node-color)]");
+  });
+});
+
+describe("unsaved changes", () => {
+  function unload() {
+    const e = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(e);
+    return e.defaultPrevented;
+  }
+
+  it("asks before a link leaves the designer with unsaved work", async () => {
+    // Regression: the back link dropped new nodes without a word.
+    await ready();
+    expect(unload()).toBe(false);
+    await userEvent.click(screen.getByRole("button", { name: "Hangup" }));
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(unload()).toBe(true);
+
+    await userEvent.click(screen.getByRole("link", { name: "common.back" }));
+    let dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveAccessibleName("Unsaved changes");
+    expect(screen.queryByText("flows list")).toBeNull();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Stay" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.getByRole("button", { name: "common.save" })).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("link", { name: "common.back" }));
+    dialog = await screen.findByRole("dialog");
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    await userEvent.click(screen.getByRole("link", { name: "common.back" }));
+    dialog = await screen.findByRole("dialog");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Leave without saving" }));
+    expect(await screen.findByText("flows list")).toBeInTheDocument();
+    // The guard is gone with the page.
+    expect(unload()).toBe(false);
+  });
+
+  it("stops asking once the changes are saved", async () => {
+    await ready();
+    const name = screen.getByDisplayValue("Main IVR");
+    await userEvent.type(name, " 2");
+    expect(unload()).toBe(true);
+    await savedDraft();
+    await waitFor(() => expect(unload()).toBe(false));
+    await userEvent.click(screen.getByRole("link", { name: "common.back" }));
+    expect(await screen.findByText("flows list")).toBeInTheDocument();
+  });
+
+  it("treats a moved node as unsaved and a rollback as a fresh draft", async () => {
+    versions = [{ id: "v1", version: 1, publishedAt: "2026-01-01" }];
+    apiPost.mockResolvedValue({});
+    await ready();
+    act(() => rf.props?.onNodesChange?.([{ type: "position", id: "h1", position: { x: 9, y: 9 } }]));
+    expect(unload()).toBe(true);
+    await userEvent.click(screen.getByRole("combobox", { name: "Rollback…" }));
+    await userEvent.click(await screen.findByRole("option", { name: "v1" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Rolled back — reloading draft"));
+    await waitFor(() => expect(unload()).toBe(false));
+  });
+
+  it("does not prompt for the reload that follows an import", async () => {
+    const original = window.location;
+    let promptedDuringReload: boolean | null = null;
+    const reload = vi.fn(() => {
+      promptedDuringReload = unload();
+    });
+    Object.defineProperty(window, "location", { configurable: true, value: { ...original, reload } });
+    apiPost.mockResolvedValue({});
+    try {
+      await ready();
+      await userEvent.type(screen.getByDisplayValue("Main IVR"), "!");
+      expect(unload()).toBe(true);
+      const file = new File(["{}"], "flow.json", { type: "application/json" });
+      Object.defineProperty(file, "text", { value: () => Promise.resolve('{"nodes":[],"edges":[]}') });
+      fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, { target: { files: [file] } });
+      await waitFor(() => expect(reload).toHaveBeenCalled());
+      expect(promptedDuringReload).toBe(false);
+    } finally {
+      Object.defineProperty(window, "location", { configurable: true, value: original });
+    }
   });
 });

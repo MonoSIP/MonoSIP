@@ -46,13 +46,21 @@ const KEYS: Array<[string, string]> = [
   ["#", ""],
 ];
 
+/**
+ * What the softphone can dial. A number copied from a page or a contact card
+ * comes with spaces, dashes and brackets; letters are never dialable.
+ */
+function dialable(text: string): string {
+  return text.replace(/[^\d+*#]/g, "");
+}
+
 type HealthMedia = {
   rtpPortsPublished?: boolean;
   warnings?: Array<{ code: string; en: string; tr: string }>;
 };
 
 export function PhonePage() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [params] = useSearchParams();
   // The softphone lives in the portal layout (lib/phone-context): leaving this
   // page keeps the registration and any call up.
@@ -113,7 +121,7 @@ export function PhonePage() {
 
   useEffect(() => {
     const dial = params.get("dial");
-    if (dial) setDigits(dial);
+    if (dial) setDigits(dialable(dial));
   }, [params]);
 
   // The dialed number stays on the keypad after hangup unless it is cleared here.
@@ -336,10 +344,14 @@ export function PhonePage() {
           ]
         : [muteAct, holdAct, mainHangup, xferAct, dndAct];
 
+  // The API sends the warning in both languages; anything but Turkish reads English.
+  const turkish = (i18n?.language ?? "").startsWith("tr");
   const bannerText = noRtp
     ? t("portal.noRtp")
     : mediaWarning
-      ? mediaWarning.en
+      ? turkish
+        ? mediaWarning.tr
+        : mediaWarning.en
       : null;
 
   return (
@@ -348,7 +360,10 @@ export function PhonePage() {
       <h1 className="sr-only">{t("nav.phone")}</h1>
       {showMediaBanner && bannerText && (
         <div
-          className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-950 dark:text-amber-100"
+          // Theme variables, not fixed amber shades: the text must stay readable on
+          // both the dark and the light surface.
+          className="rounded-md border border-[var(--warning)] px-3 py-2 text-sm text-[var(--text)]"
+          style={{ background: "color-mix(in oklab, var(--warning) 14%, transparent)" }}
           role="status"
         >
           {bannerText}
@@ -370,7 +385,7 @@ export function PhonePage() {
               {statusText}
             </span>
             <span className="flex items-center gap-1.5">
-              {dnd && <span className="sp-chip">DND</span>}
+              {dnd && <span className="sp-chip" title={t("portal.dnd")}>{t("portal.dndShort")}</span>}
               {me.data?.number && (
                 <span className="sp-identity">
                   {me.data.name ? `${me.data.name} · ` : ""}
@@ -388,7 +403,7 @@ export function PhonePage() {
                   value={digits}
                   inputMode="tel"
                   aria-label={t("portal.enterNumber")}
-                  onChange={(e) => setDigits(e.target.value)}
+                  onChange={(e) => setDigits(dialable(e.target.value))}
                   onKeyDown={(e) => {
                     if (e.key === "Escape") {
                       e.preventDefault();
@@ -404,8 +419,8 @@ export function PhonePage() {
                 <button
                   className="sp-backspace"
                   type="button"
-                  title="Backspace"
-                  aria-label="Backspace"
+                  title={t("portal.backspace")}
+                  aria-label={t("portal.backspace")}
                   onClick={() => setDigits((v) => v.slice(0, -1))}
                   disabled={!digits}
                 >
@@ -510,13 +525,13 @@ export function PhonePage() {
             <div className="sp-overlay">
               <div className="flex items-center justify-between">
                 <span className="text-sm font-semibold">{t("portal.transfer")}</span>
-                <button className="sp-backspace !text-[var(--text-muted)]" type="button" aria-label="Close" onClick={() => setXferOpen(false)}>
+                <button className="sp-backspace !text-[var(--text-muted)]" type="button" aria-label={t("portal.xferClose")} onClick={() => setXferOpen(false)}>
                   <X size={18} />
                 </button>
               </div>
               <input
                 className="input w-full font-mono"
-                placeholder="Transfer to extension…"
+                placeholder={t("portal.xferPlaceholder")}
                 value={xferTarget}
                 onChange={(e) => setXferTarget(e.target.value.replace(/[^\d*#]/g, ""))}
               />
@@ -529,7 +544,7 @@ export function PhonePage() {
                     void phone
                       .transfer(xferTarget, domain)
                       .then(() => {
-                        toast.success(`Transferred to ${xferTarget}`);
+                        toast.success(t("portal.xferDone", { target: xferTarget }));
                         setXferOpen(false);
                         setXferTarget("");
                         // Softphone also emits ended→idle; keep UI in sync for mocks.
@@ -538,7 +553,7 @@ export function PhonePage() {
                       .catch((e) => toast.error((e as Error).message));
                   }}
                 >
-                  Blind
+                  {t("portal.xferBlind")}
                 </Button>
                 <Button
                   className="justify-center"
@@ -547,11 +562,11 @@ export function PhonePage() {
                   onClick={() => {
                     void phone
                       .startConsult(xferTarget, domain)
-                      .then(() => toast.message("Consult ringing — Complete when answered"))
+                      .then(() => toast.message(t("portal.xferConsultRinging")))
                       .catch((e) => toast.error((e as Error).message));
                   }}
                 >
-                  Consult
+                  {t("portal.xferConsult")}
                 </Button>
                 <Button
                   variant="solid" className="justify-center"
@@ -560,7 +575,7 @@ export function PhonePage() {
                     void phone
                       .completeConsultTransfer()
                       .then(() => {
-                        toast.success("Attended transfer done");
+                        toast.success(t("portal.xferAttendedDone"));
                         setXferOpen(false);
                         setXferTarget("");
                         resetCall();
@@ -568,7 +583,7 @@ export function PhonePage() {
                       .catch((e) => toast.error((e as Error).message));
                   }}
                 >
-                  Complete
+                  {t("portal.xferComplete")}
                 </Button>
                 <Button
                   className="justify-center"
@@ -578,12 +593,12 @@ export function PhonePage() {
                       .cancelConsult()
                       .then(() => {
                         setHeld(false);
-                        toast.message("Consult cancelled");
+                        toast.message(t("portal.xferConsultCancelled"));
                       })
                       .catch((e) => toast.error((e as Error).message));
                   }}
                 >
-                  Cancel consult
+                  {t("portal.xferCancelConsult")}
                 </Button>
               </div>
             </div>

@@ -149,12 +149,26 @@ describe("ReportsPage cards", () => {
     expect(screen.getByText("0.0")).toBeInTheDocument();
   });
 
-  it("renders placeholders while every report request fails", async () => {
+  it("says each report could not be loaded instead of showing zeros, and retries", async () => {
+    // Regression: failed requests rendered as "0 calls" and "no samples yet".
+    const answer = apiGet.getMockImplementation()!;
     apiGet.mockRejectedValue(new Error("down"));
     renderPage(<ReportsPage />);
-    await waitFor(() => expect(apiGet).toHaveBeenCalledTimes(5));
-    expect(screen.getAllByText("0").length).toBeGreaterThanOrEqual(4);
-    expect(screen.getByText(/has no samples yet/)).toBeInTheDocument();
+    // Summary, quality, queues, extensions and the two IVR cards.
+    await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(6));
+    expect(screen.queryByText(/has no samples yet/)).toBeNull();
+    expect(screen.queryByText("0%")).toBeNull();
+
+    apiGet.mockImplementation(answer);
+    for (const alert of screen.getAllByRole("alert")) {
+      fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    }
+    expect(await screen.findByText("75%")).toBeInTheDocument();
+    expect(await screen.findByText("4.21")).toBeInTheDocument();
+    expect(await screen.findByText("800")).toBeInTheDocument();
+    expect(await screen.findByText("201")).toBeInTheDocument();
+    expect(await screen.findByText("menu:Main")).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
   });
 });
 
@@ -176,6 +190,24 @@ describe("ReportsPage date range", () => {
     for (const r of ["summary", "extensions", "queues", "ivr", "quality"]) {
       await waitFor(() => expect(apiGet).toHaveBeenCalledWith(`/api/v1/admin/reports/${r}${qs}`));
     }
+  });
+
+  it("refuses a From date after the To date and asks for nothing", async () => {
+    // Regression: a reversed range was sent and every report showed zeros.
+    renderPage(<ReportsPage />);
+    await waitFor(() => expect(apiGet).toHaveBeenCalledTimes(5));
+    const [fromInput, toInput] = Array.from(
+      document.querySelectorAll('input[type="datetime-local"]'),
+    ) as HTMLInputElement[];
+    fireEvent.change(toInput!, { target: { value: "2026-01-02T09:00" } });
+    await waitFor(() => expect(apiGet).toHaveBeenCalledTimes(10));
+    fireEvent.change(fromInput!, { target: { value: "2026-01-03T09:00" } });
+    expect(await screen.findByRole("alert")).toHaveTextContent("The From date must be before the To date.");
+    expect(apiGet).toHaveBeenCalledTimes(10);
+
+    fireEvent.change(fromInput!, { target: { value: "2026-01-01T09:00" } });
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    await waitFor(() => expect(apiGet).toHaveBeenCalledTimes(15));
   });
 
   it("sends only the bound that is set", async () => {

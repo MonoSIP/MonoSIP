@@ -82,6 +82,7 @@ vi.mock("sonner", () => ({
 
 import { MissedPage } from "../admin/MissedPage";
 import { MySettingsPage } from "./MySettingsPage";
+import { setAppLocale } from "../../i18n";
 import { useStore } from "../../store";
 import { MyVoicemailPage } from "./MyVoicemailPage";
 
@@ -112,6 +113,8 @@ function tab(name: string) {
 }
 
 beforeEach(() => {
+  // One test switches the page to Turkish; labels are looked up in English.
+  setAppLocale("en");
   vi.clearAllMocks();
   Object.defineProperty(navigator, "mediaDevices", {
     configurable: true,
@@ -254,12 +257,13 @@ describe("password and voicemail error handling", () => {
 
     renderPage(<MySettingsPage />);
 
-    const input = await screen.findByLabelText("auth.password");
+    const input = await screen.findByLabelText("New password");
+    await userEvent.type(screen.getByLabelText("Current password"), "oldsecret");
     await userEvent.type(input, "supersecret");
     const card = screen.getByRole("heading", { name: "auth.password" }).closest("section")!;
     await userEvent.click(within(card).getByRole("button", { name: "common.save" }));
 
-    expect(patch).toHaveBeenCalledWith("/api/v1/me/password", { password: "supersecret" });
+    expect(patch).toHaveBeenCalledWith("/api/v1/me/password", { currentPassword: "oldsecret", password: "supersecret" });
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("password too short"));
     // onError does not clear the field, so the user does not lose what they typed.
     expect(input).toHaveValue("supersecret");
@@ -272,12 +276,13 @@ describe("password and voicemail error handling", () => {
 
     renderPage(<MySettingsPage />);
 
-    const input = await screen.findByLabelText("auth.password");
+    const input = await screen.findByLabelText("New password");
+    await userEvent.type(screen.getByLabelText("Current password"), "oldsecret");
     await userEvent.type(input, "supersecret");
     const card = screen.getByRole("heading", { name: "auth.password" }).closest("section")!;
     await userEvent.click(within(card).getByRole("button", { name: "common.save" }));
 
-    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("OK"));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Password changed"));
     expect(input).toHaveValue("");
   });
 
@@ -301,11 +306,12 @@ describe("password and voicemail error handling", () => {
     seedSettings();
     renderPage(<MySettingsPage />);
 
-    const input = await screen.findByLabelText("auth.password");
+    const input = await screen.findByLabelText("New password");
     const card = screen.getByRole("heading", { name: "auth.password" }).closest("section")!;
     const save = within(card).getByRole("button", { name: "common.save" });
     expect(save).toBeDisabled();
 
+    await userEvent.type(screen.getByLabelText("Current password"), "oldsecret");
     await userEvent.type(input, "short123");
     expect(save).toBeEnabled();
   });

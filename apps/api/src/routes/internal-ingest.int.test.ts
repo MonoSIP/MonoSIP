@@ -86,6 +86,16 @@ function stageAudio(name: string, source = TONE): string {
   return p;
 }
 
+/** Mailbox recordings are only accepted from the voicemail directory. */
+function stageVoicemail(name: string): string {
+  const dir = path.join(config.asterisk.configDir, "voicemail");
+  mkdirSync(dir, { recursive: true });
+  const p = path.join(dir, name);
+  writeFileSync(p, readFileSync(TONE));
+  writtenFiles.push(p);
+  return p;
+}
+
 // -------------------------------------------------------------- CDR ingest
 
 describe("POST /api/v1/internal/cdr", () => {
@@ -389,7 +399,7 @@ describe("POST /api/v1/internal/voicemail", () => {
       .from(extensions)
       .where(eq(extensions.id, fx.extensionId));
 
-    const file = stageAudio("int-vm.wav");
+    const file = stageVoicemail("int-vm.wav");
     const res = await postInternal("/api/v1/internal/voicemail", {
       extension: ext!.number,
       caller: "1000",
@@ -412,7 +422,7 @@ describe("POST /api/v1/internal/voicemail", () => {
       .from(extensions)
       .where(eq(extensions.id, fx.extensionId));
 
-    const file = stageAudio("int-vm-nocaller.wav");
+    const file = stageVoicemail("int-vm-nocaller.wav");
     const res = await postInternal("/api/v1/internal/voicemail", {
       extension: ext!.number,
       file,
@@ -423,7 +433,7 @@ describe("POST /api/v1/internal/voicemail", () => {
   });
 
   it("404s an unknown extension number", async () => {
-    const file = stageAudio("int-vm-noext.wav");
+    const file = stageVoicemail("int-vm-noext.wav");
     const res = await postInternal("/api/v1/internal/voicemail", {
       extension: "777777",
       file,

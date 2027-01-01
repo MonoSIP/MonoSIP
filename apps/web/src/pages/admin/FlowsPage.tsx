@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { GitBranch, Hash, List, Pencil, Tag, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../../lib/api";
+import { LoadError, useConfirmDelete } from "../../components/feedback";
 import { Button, IconBtn, Modal, PageHeader, SectionCard, TextField } from "../../components/ui";
 import { tr } from "../../i18n";
 import { fmtDateTime } from "../../lib/datetime";
@@ -16,6 +17,7 @@ export function FlowsPage() {
   const [name, setName] = useState("");
   const [ext, setExt] = useState("");
   const [formOpen, setFormOpen] = useState(false);
+  const { confirmDelete, dialog: deleteDialog } = useConfirmDelete();
   const list = useQuery({
     queryKey: ["flows"],
     queryFn: () =>
@@ -39,17 +41,17 @@ export function FlowsPage() {
       setName("");
       setExt("");
       setFormOpen(false);
+      toast.success(tr("Flow created"));
       void qc.invalidateQueries({ queryKey: ["flows"] });
     },
     onError: (e: Error) => toast.error(e.message),
   });
   const remove = useMutation({
     mutationFn: (id: string) => api.delete(`/api/v1/admin/flows/${id}`),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["flows"] });
-      toast.success(tr("Flow deleted"));
-    },
+    onSuccess: () => toast.success(tr("Flow deleted")),
     onError: (e: Error) => toast.error(e.message),
+    // Also after a refusal: the flow may already be gone, or still be in use.
+    onSettled: () => void qc.invalidateQueries({ queryKey: ["flows"] }),
   });
 
   return (
@@ -71,6 +73,9 @@ export function FlowsPage() {
           </Button>
         }
       >
+        {list.isError ? (
+          <LoadError onRetry={() => void list.refetch()} />
+        ) : (
         <table className="table">
           <thead>
             <tr>
@@ -86,7 +91,7 @@ export function FlowsPage() {
               <tr key={f.id}>
                 <td className="col-grow">{f.name}</td>
                 <td className="font-mono">{f.extensionNumber ?? "—"}</td>
-                <td>{f.publishedVersionId ? "Published" : "Draft"}</td>
+                <td>{f.publishedVersionId ? tr("Published") : tr("Draft")}</td>
                 <td>{fmtDateTime(f.updatedAt)}</td>
                 <td className="col-actions">
                   <div className="btn-icon-row">
@@ -97,7 +102,14 @@ export function FlowsPage() {
                       danger
                       pending={remove.isPending && remove.variables === f.id}
                       // `pending` disables the button, so a repeat click cannot fire.
-                      onClick={() => remove.mutate(f.id)}
+                      onClick={() =>
+                        confirmDelete(
+                          f.publishedVersionId
+                            ? tr("published flow {{v0}}", { v0: f.name })
+                            : tr("flow {{v0}}", { v0: f.name }),
+                          () => remove.mutate(f.id),
+                        )
+                      }
                     />
                   </div>
                 </td>
@@ -105,6 +117,7 @@ export function FlowsPage() {
             ))}
           </tbody>
         </table>
+        )}
       </SectionCard>
       <Modal open={formOpen} onOpenChange={setFormOpen} title={t("common.create")}>
         <form
@@ -138,6 +151,7 @@ export function FlowsPage() {
           </Button>
         </form>
       </Modal>
+      {deleteDialog}
     </div>
   );
 }

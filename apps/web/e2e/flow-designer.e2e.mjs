@@ -135,6 +135,8 @@ try {
   // Delete the first node via React Flow's default Backspace-on-selection.
   await page.locator(".react-flow__node").first().click();
   await page.keyboard.press("Backspace");
+  // The keyboard delete asks first, like the trash button does.
+  await page.getByRole("dialog").getByRole("button", { name: "Delete", exact: true }).click();
   await page.waitForFunction(() => document.querySelectorAll(".react-flow__node").length === 1);
 
   // Save again and assert the PUT draft carries the remaining node type.

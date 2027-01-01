@@ -61,6 +61,16 @@ beforeEach(() => {
 });
 
 describe("MissedPage", () => {
+  it("says the list could not be loaded instead of showing an empty table, and retries", async () => {
+    apiGet.mockRejectedValueOnce(new Error("down"));
+    renderPage();
+    const alert = await screen.findByRole("alert");
+    expect(screen.queryByRole("table")).toBeNull();
+    await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("05321112233")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("filters rows per tab and offers the right actions per status", async () => {
     renderPage();
 

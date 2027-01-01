@@ -161,6 +161,8 @@ describe("seed", () => {
     expect(q).toMatchObject({ number: "300", strategy: "rrmemory" });
     expect(await db.select().from(s.queueMembers)).toHaveLength(3);
     const [sched] = await db.select().from(s.schedules);
+    // Open hours go to the demo queue itself, not to a queue destination with no queue.
+    expect(sched).toMatchObject({ openDestType: "queue", openDestId: q!.id });
     expect(await db.select().from(s.scheduleRanges)).toHaveLength(15);
 
     const [flow] = await db.select().from(s.flows);

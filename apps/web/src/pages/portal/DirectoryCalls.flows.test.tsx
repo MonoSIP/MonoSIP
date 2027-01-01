@@ -20,7 +20,11 @@ vi.mock("../../lib/api", () => ({
     post: (...a: unknown[]) => post(...(a as [])),
   },
 }));
-vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (k: string) => k }) }));
+// The shared load-error block imports the real i18n module, which needs the real initReactI18next.
+vi.mock("react-i18next", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("react-i18next")>();
+  return { ...actual, useTranslation: () => ({ t: (k: string) => k }) };
+});
 
 import { DirectoryPage } from "./DirectoryPage";
 import { MyCallsPage } from "./MyCallsPage";
@@ -47,15 +51,15 @@ describe("DirectoryPage", () => {
     ]);
     renderPage(<DirectoryPage />);
     const ali = (await screen.findByText("Ali")).parentElement!.parentElement as HTMLElement;
-    expect(within(ali).getByText("idle")).toHaveClass("badge-ok");
+    expect(within(ali).getByText("portal.presence.idle")).toHaveClass("badge-ok");
     await userEvent.click(within(ali).getByRole("button", { name: "portal.dial" }));
     expect(navigate).toHaveBeenCalledWith("/?dial=201");
 
     const bora = screen.getByText("Bora").parentElement!.parentElement as HTMLElement;
-    expect(within(bora).getByText("dnd")).toHaveClass("badge-warn");
+    expect(within(bora).getByText("portal.presence.dnd")).toHaveClass("badge-warn");
 
     const cem = screen.getByText("Cem").parentElement!.parentElement as HTMLElement;
-    expect(within(cem).getByText("DND")).toHaveClass("badge-warn");
+    expect(within(cem).getByText("portal.presence.dnd")).toHaveClass("badge-warn");
     expect(within(cem).getByRole("button", { name: "portal.dial" })).toBeDisabled();
     expect(get).toHaveBeenCalledWith("/api/v1/me/directory");
   });
@@ -66,10 +70,15 @@ describe("DirectoryPage", () => {
     expect(await screen.findByRole("status")).toHaveTextContent("portal.directoryEmpty");
   });
 
-  it("shows the empty state when the request fails", async () => {
-    get.mockRejectedValue(new Error("down"));
+  it("shows a load error with a retry, not the empty state, when the request fails", async () => {
+    get.mockRejectedValueOnce(new Error("down"));
     renderPage(<DirectoryPage />);
-    expect(await screen.findByRole("status")).toHaveTextContent("portal.directoryEmpty");
+    const alert = await screen.findByRole("alert");
+    expect(screen.queryByText("portal.directoryEmpty")).not.toBeInTheDocument();
+    get.mockResolvedValue([{ id: "1", number: "201", name: "Ali", state: "online", dnd: false }]);
+    await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Ali")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("shows nothing while loading", async () => {
@@ -77,7 +86,7 @@ describe("DirectoryPage", () => {
     renderPage(<DirectoryPage />);
     expect(screen.getByRole("heading", { name: "nav.directory" })).toBeInTheDocument();
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
-    expect(screen.queryByText("Extensions")).not.toBeInTheDocument();
+    expect(screen.queryByText("portal.directoryTitle")).not.toBeInTheDocument();
   });
 });
 
@@ -118,21 +127,21 @@ describe("MyCallsPage", () => {
     renderPage(<MyCallsPage />);
     await screen.findByText("0555");
 
-    await userEvent.click(screen.getByRole("button", { name: "Inbound" }));
+    await userEvent.click(screen.getByRole("button", { name: "portal.callsInbound" }));
     expect(rows()).toHaveLength(3);
     expect(screen.queryByText("0555")).not.toBeInTheDocument();
 
-    await userEvent.click(screen.getByRole("button", { name: "Outbound" }));
+    await userEvent.click(screen.getByRole("button", { name: "portal.callsOutbound" }));
     expect(rows()).toHaveLength(1);
     expect(screen.getByText("0555")).toBeInTheDocument();
 
-    await userEvent.click(screen.getByRole("button", { name: "Missed" }));
+    await userEvent.click(screen.getByRole("button", { name: "portal.callsMissed" }));
     expect(rows()).toHaveLength(1);
     expect(screen.getByText("400")).toBeInTheDocument();
     // No pending missed rows → no pending section.
-    expect(screen.queryByText("Pending missed")).not.toBeInTheDocument();
+    expect(screen.queryByText("portal.callsPendingMissed")).not.toBeInTheDocument();
 
-    await userEvent.click(screen.getByRole("button", { name: "All" }));
+    await userEvent.click(screen.getByRole("button", { name: "portal.callsAll" }));
     expect(rows()).toHaveLength(4);
   });
 
@@ -140,11 +149,11 @@ describe("MyCallsPage", () => {
     seed([{ id: "m1", number: "777", target: null, status: "pending", seen: false, at: "2026-01-01T12:00:00Z" }]);
     renderPage(<MyCallsPage />);
     await screen.findByText("0555");
-    await userEvent.click(screen.getByRole("button", { name: "Missed" }));
-    expect(await screen.findByText("Pending missed")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "portal.callsMissed" }));
+    expect(await screen.findByText("portal.callsPendingMissed")).toBeInTheDocument();
     await waitFor(() => expect(post).toHaveBeenCalledWith("/api/v1/me/missed-calls/seen"));
     const missedRow = screen.getByText("777").closest("li") as HTMLElement;
-    expect(missedRow).toHaveTextContent("pending");
+    expect(missedRow).toHaveTextContent("portal.callStatus.pending");
     await userEvent.click(within(missedRow).getByRole("button", { name: "portal.dial" }));
     expect(navigate).toHaveBeenCalledWith("/?dial=777");
   });
@@ -162,6 +171,28 @@ describe("MyCallsPage", () => {
     get.mockImplementation(() => new Promise(() => {}));
     renderPage(<MyCallsPage />);
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
-    expect(screen.queryByText("Call history")).not.toBeInTheDocument();
+    expect(screen.queryByText("portal.callsHistory")).not.toBeInTheDocument();
+  });
+
+  it("shows a load error with a retry, not the empty state, when the calls request fails", async () => {
+    let fail = true;
+    get.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/me") return { number: "101" };
+      if (path === "/api/v1/me/calls") {
+        if (fail) throw new Error("Internal error");
+        return calls;
+      }
+      return [];
+    });
+    renderPage(<MyCallsPage />);
+    const alert = await screen.findByRole("alert");
+    expect(screen.queryByText("portal.callsEmpty")).not.toBeInTheDocument();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    fail = false;
+    await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("0555")).toBeInTheDocument();
+    expect(screen.getByText("portal.callsHistory")).toBeInTheDocument();
+    expect(rows()[0]).toHaveTextContent("portal.callStatus.ANSWERED");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

@@ -86,13 +86,15 @@ describe("cdr failure paths", () => {
       ],
     ];
     const recovered = cdrMetrics.startRaceRecovered;
-    await cdrStart({ callId: "e-1", direction: "inbound", caller: "1", callee: "101" });
+    const kept = await cdrStart({ callId: "e-1", direction: "inbound", caller: "1", callee: "101" });
+    expect(kept).toBe(true);
     expect(cdrMetrics.startRaceRecovered).toBe(recovered + 1);
     expect(cdrIsOpen("e-1")).toBe(true);
 
     state.selectFails = true;
     const errs = cdrMetrics.startErrors;
-    await cdrStart({ callId: "e-2", direction: "inbound", caller: "1", callee: "101" });
+    const lost = await cdrStart({ callId: "e-2", direction: "inbound", caller: "1", callee: "101" });
+    expect(lost).toBe(false);
     expect(cdrMetrics.startErrors).toBe(errs + 1);
     expect(cdrIsOpen("e-2")).toBe(false);
     warn.mockRestore();

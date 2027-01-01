@@ -43,12 +43,19 @@ const sip = vi.hoisted(() => {
   };
 
   /** Knobs a test turns before the code under test reaches sip.js. */
+  /** The first INVITE just resolves; a re-INVITE on a live call (hold/resume) is accepted. */
+  const acceptInvite = async (s: { state: string }, opts?: unknown): Promise<void> => {
+    if (s.state === SessionState.Established) {
+      (opts as { requestDelegate?: { onAccept?: () => void } } | undefined)?.requestDelegate?.onAccept?.();
+    }
+  };
+
   const script = {
     start: async (): Promise<void> => {},
     register: async (_reg: Registerer, _opts?: unknown): Promise<void> => {
       _reg.setState(RegistererState.Registered);
     },
-    invite: async (_s: Inviter, _opts?: unknown): Promise<void> => {},
+    invite: async (_s: { state: string }, _opts?: unknown): Promise<void> => {},
   };
 
   class UserAgent {
@@ -87,8 +94,12 @@ const sip = vi.hoisted(() => {
     state: string = SessionState.Initial;
     stateChange = new Emitter<string>();
     sessionDescriptionHandler: unknown = undefined;
+    sessionDescriptionHandlerOptionsReInvite: Record<string, unknown> = {};
+    invite = vi.fn((opts?: unknown) => script.invite(this, opts));
     bye = vi.fn(async () => {});
-    refer = vi.fn(async (_uri: unknown, _opts?: unknown) => {});
+    refer = vi.fn(async (_target: unknown, opts?: { requestDelegate?: { onAccept?: () => void } }) => {
+      opts?.requestDelegate?.onAccept?.();
+    });
     info = vi.fn(async (_opts: unknown) => {});
     setState(s: string) {
       this.state = s;
@@ -100,7 +111,6 @@ const sip = vi.hoisted(() => {
     static instances: Inviter[] = [];
     remoteIdentity: { uri: Uri };
     dialog?: { id?: { callId?: string; localTag?: string; remoteTag?: string } };
-    invite = vi.fn((opts?: unknown) => script.invite(this, opts));
     cancel = vi.fn(async () => {});
     constructor(
       public ua: UserAgent,
@@ -144,6 +154,7 @@ const sip = vi.hoisted(() => {
     Invitation,
     Web,
     script,
+    acceptInvite,
   };
 });
 
@@ -268,7 +279,7 @@ beforeEach(() => {
   Inviter.instances = [];
   sip.script.start = async () => {};
   sip.script.register = async (reg) => reg.setState(RegistererState.Registered);
-  sip.script.invite = async () => {};
+  sip.script.invite = sip.acceptInvite;
   FakeAudioContext.instances = [];
   FakeAudioContext.failCreate = false;
   FakeAudioContext.noStreamDest = false;
@@ -343,6 +354,7 @@ async function dialed(sp: Softphone, pc = fakePc()) {
     s.sessionDescriptionHandler = { peerConnection: pc };
   };
   await sp.dial("1002", "pbx.example");
+  sip.script.invite = sip.acceptInvite;
   return { inviter: Inviter.instances.at(-1)!, pc };
 }
 
@@ -1128,8 +1140,66 @@ describe("mute and hold across calls", () => {
     const inv = incoming(ua);
     inv.state = SessionState.Established;
     await expect(sp.setHold(true)).resolves.toBeUndefined();
-    inv.sessionDescriptionHandler = { peerConnection: { getSenders: () => [{ track: null }] } };
+    inv.sessionDescriptionHandler = {
+      peerConnection: { getSenders: () => [{ track: null }], getReceivers: () => [{ track: null }] },
+    };
     await expect(sp.setHold(true)).resolves.toBeUndefined();
+  });
+
+  it("puts the call on hold with a re-INVITE and silences both directions locally", async () => {
+    const { sp } = await connected();
+    const { inviter, pc } = await dialed(sp);
+    inviter.setState(SessionState.Established);
+    inviter.invite.mockClear();
+    await sp.setHold(true);
+    expect(inviter.invite).toHaveBeenCalledTimes(1);
+    expect(inviter.sessionDescriptionHandlerOptionsReInvite).toMatchObject({ hold: true });
+    expect(sp.onHold).toBe(true);
+    expect(pc.senderTrack.enabled).toBe(false);
+    expect(pc.receiverTrack.enabled).toBe(false);
+
+    await sp.setHold(false);
+    expect(inviter.invite).toHaveBeenCalledTimes(2);
+    expect(inviter.sessionDescriptionHandlerOptionsReInvite).toMatchObject({ hold: false });
+    expect(sp.onHold).toBe(false);
+    expect(pc.senderTrack.enabled).toBe(true);
+    expect(pc.receiverTrack.enabled).toBe(true);
+  });
+
+  it("stays off hold and says why when the PBX rejects the re-INVITE", async () => {
+    const { sp } = await connected();
+    const { inviter, pc } = await dialed(sp);
+    inviter.setState(SessionState.Established);
+    inviter.sessionDescriptionHandlerOptionsReInvite = { iceGatheringTimeout: 3000 };
+    const rejectWith = (message: unknown) => async (_s: unknown, opts?: unknown) => {
+      (opts as { requestDelegate: { onReject: (r: unknown) => void } }).requestDelegate.onReject({ message });
+    };
+    sip.script.invite = rejectWith({ statusCode: 488 });
+    await expect(sp.setHold(true)).rejects.toThrow("Hold rejected (488)");
+    expect(sp.onHold).toBe(false);
+    expect(inviter.sessionDescriptionHandlerOptionsReInvite).toEqual({ iceGatheringTimeout: 3000 });
+    expect(pc.senderTrack.enabled).toBe(true);
+
+    sip.script.invite = rejectWith({});
+    await expect(sp.setHold(true)).rejects.toThrow("Hold rejected (no reply)");
+  });
+
+  it("reports a resume that could not be sent or was refused", async () => {
+    const { sp } = await connected();
+    const { inviter } = await dialed(sp);
+    inviter.setState(SessionState.Established);
+    await sp.setHold(true);
+    sip.script.invite = async () => {
+      throw new Error("transport down");
+    };
+    await expect(sp.setHold(false)).rejects.toThrow("transport down");
+    expect(sp.onHold).toBe(true);
+    sip.script.invite = async (_s, opts) => {
+      (opts as { requestDelegate: { onReject: (r: unknown) => void } }).requestDelegate.onReject({
+        message: { statusCode: 500 },
+      });
+    };
+    await expect(sp.setHold(false)).rejects.toThrow("Resume rejected (500)");
   });
 });
 
@@ -1204,7 +1274,7 @@ describe("attended transfer", () => {
     await expect(sp2.startConsult("1004", "pbx.example")).rejects.toThrow("Consult already in progress");
   });
 
-  it("holds the caller, dials the consult target and completes with Replaces", async () => {
+  it("holds the caller, dials the consult target and hands the consult dialog to the PBX", async () => {
     vi.useFakeTimers();
     const { sp, original, pc, phases } = await onCall();
     await sp.startConsult("1003", "pbx.example");
@@ -1217,36 +1287,47 @@ describe("attended transfer", () => {
     consult.sessionDescriptionHandler = { peerConnection: consultPc };
     consult.setState(SessionState.Established);
     expect(consultPc.addEventListener).toHaveBeenCalled();
-    consult.dialog = { id: { callId: "c1", localTag: "lt", remoteTag: "rt" } };
-    consult.bye.mockRejectedValueOnce(new Error("gone"));
     await sp.completeConsultTransfer();
-    expect(original.refer).toHaveBeenCalledWith(consult.remoteIdentity.uri, {
-      requestOptions: { extraHeaders: ["Replaces: c1;to-tag=rt;from-tag=lt"] },
-    });
+    // The session itself is the target, so Refer-To carries the Replaces parameter.
+    expect(original.refer.mock.calls[0]![0]).toBe(consult);
     expect(sp.session).toBeNull();
     expect(phases.at(-1)![0]).toBe("ended");
+    // Neither leg is ended by us while the PBX is still replacing the dialog.
+    expect(consult.bye).not.toHaveBeenCalled();
+    expect(original.bye).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(2500);
     expect(sp.callPhase).toBe("idle");
   });
 
-  it("falls back to a plain REFER without dialog tags", async () => {
+  it("ends only the legs the PBX left up after the transfer", async () => {
+    vi.useFakeTimers();
     const { sp, original } = await onCall();
     await sp.startConsult("1003", "pbx.example");
     const consult = Inviter.instances.at(-1)!;
     consult.state = SessionState.Established;
+    consult.bye.mockRejectedValueOnce(new Error("gone"));
     await sp.completeConsultTransfer();
-    expect(original.refer).toHaveBeenCalledWith(consult.remoteIdentity.uri);
-    expect(consult.bye).toHaveBeenCalled();
+    original.state = SessionState.Terminated;
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(consult.bye).toHaveBeenCalledTimes(1);
+    expect(original.bye).not.toHaveBeenCalled();
   });
 
-  it("refuses completion without a consult or REFER support", async () => {
+  it("keeps both calls when the PBX refuses the transfer", async () => {
     const { sp, original } = await onCall();
     await expect(sp.completeConsultTransfer()).rejects.toThrow("No consult call to complete");
     await sp.startConsult("1003", "pbx.example");
     const consult = Inviter.instances.at(-1)!;
     consult.state = SessionState.Established;
-    (original as { refer?: unknown }).refer = undefined;
-    await expect(sp.completeConsultTransfer()).rejects.toThrow("Attended REFER not supported");
+    type Reject = { requestDelegate: { onReject: (r: { message: { statusCode?: number } }) => void } };
+    original.refer.mockImplementationOnce(async (_t: unknown, o: unknown) => (o as Reject).requestDelegate.onReject({ message: { statusCode: 603 } }));
+    await expect(sp.completeConsultTransfer()).rejects.toThrow("Transfer rejected (603)");
+    original.refer.mockImplementationOnce(async (_t: unknown, o: unknown) => (o as Reject).requestDelegate.onReject({ message: {} }));
+    await expect(sp.completeConsultTransfer()).rejects.toThrow("Transfer rejected (no reply)");
+    original.refer.mockRejectedValueOnce(new Error("socket closed"));
+    await expect(sp.completeConsultTransfer()).rejects.toThrow("socket closed");
+    expect(sp.session).toBe(original);
+    expect(consult.bye).not.toHaveBeenCalled();
   });
 
   it("forgets a consult the far end hung up", async () => {
@@ -1299,8 +1380,9 @@ describe("attended transfer", () => {
 
   it("frees the consult slot and resumes the caller when the consult INVITE fails", async () => {
     const { sp, pc } = await onCall();
-    sip.script.invite = async (s) => {
-      s.setState(SessionState.Terminated);
+    sip.script.invite = async (s, opts) => {
+      if (s.state === SessionState.Established) return sip.acceptInvite(s, opts); // the hold re-INVITE
+      (s as unknown as { setState(v: string): void }).setState(SessionState.Terminated);
       throw Object.assign(new Error("denied"), { name: "NotAllowedError" });
     };
     await expect(sp.startConsult("1003", "pbx.example")).rejects.toThrow("Microphone permission is required");
@@ -1308,7 +1390,7 @@ describe("attended transfer", () => {
     expect(sp.onHold).toBe(false);
     expect(pc.senderTrack.enabled).toBe(true);
     // A retry is not blocked by the failed attempt.
-    sip.script.invite = async () => {};
+    sip.script.invite = sip.acceptInvite;
     await expect(sp.startConsult("1003", "pbx.example")).resolves.toBeUndefined();
   });
 });
@@ -1561,10 +1643,25 @@ describe("edge flows", () => {
     const ctx = await connected();
     const { inviter } = await dialed(ctx.sp);
     inviter.setState(SessionState.Established);
-    sip.script.invite = async () => {
+    sip.script.invite = async (inv, opts) => {
+      if (inv === inviter) return sip.acceptInvite(inv, opts);
       throw new Error("socket closed");
     };
     await expect(ctx.sp.startConsult("1003", "pbx.example")).rejects.toThrow("socket closed");
+    expect(inner(ctx.sp).consultSession).toBeNull();
+    expect(ctx.sp.onHold).toBe(false);
+  });
+
+  it("leaves a newer consult alone when an older attempt fails late", async () => {
+    const ctx = await connected();
+    const { inviter } = await dialed(ctx.sp);
+    inviter.setState(SessionState.Established);
+    sip.script.invite = async (inv, opts) => {
+      if (inv === inviter) return sip.acceptInvite(inv, opts);
+      inv.setState(SessionState.Terminated);
+      throw new Error("late failure");
+    };
+    await expect(ctx.sp.startConsult("1003", "pbx.example")).rejects.toThrow();
     expect(inner(ctx.sp).consultSession).toBeNull();
   });
 

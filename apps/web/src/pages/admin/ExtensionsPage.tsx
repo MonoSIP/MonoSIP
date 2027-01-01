@@ -2,10 +2,11 @@ import { useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { Download, KeyRound, Pencil, Trash2, Upload, UserPlus, Users } from "lucide-react";
+import { Copy, Download, KeyRound, Pencil, Trash2, Upload, UserPlus, Users } from "lucide-react";
 import { api } from "../../lib/api";
 import { DestPicker } from "../../components/DestPicker";
 import { Button, Checkbox, IconBtn, Modal, PageHeader, SectionCard, SelectField, SelectInput, TextField, Switch, usePendingAction } from "../../components/ui";
+import { LoadError, useConfirmDelete } from "../../components/feedback";
 import { tr } from "../../i18n";
 
 type Ext = {
@@ -45,6 +46,25 @@ function generatePassword(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(14));
   return Array.from(bytes, (b) => chars[b % chars.length]).join("");
 }
+
+/**
+ * True when the text can be an extensions CSV: a header row naming `number`, or,
+ * for a headerless file in export order, a first cell that is an extension number.
+ * Anything else imports nothing, which the server reports as a success.
+ */
+function looksLikeExtensionsCsv(text: string): boolean {
+  const first = text.replace(/^\uFEFF/, "").split(/\r?\n/).find((line) => line.trim() !== "") ?? "";
+  const cells = first.split(/[,;\t]/).map((c) => c.trim().replace(/^"|"$/g, "").toLowerCase());
+  return cells.includes("number") || /^\d{2,6}$/.test(cells[0]!);
+}
+
+/** Stored forwarding conditions, in the words a user would use. */
+const FWD_CONDITIONS = [
+  { value: "always", label: "Always" },
+  { value: "noanswer", label: "No answer" },
+  { value: "busy", label: "Busy" },
+  { value: "chanunavail", label: "Unavailable" },
+] as const;
 
 export function ExtensionsPage() {
   const { t } = useTranslation();
@@ -86,6 +106,11 @@ export function ExtensionsPage() {
     Array<{ number: string; portalPassword: string }>
   >([]);
 
+  // A generated password cannot be read again later, so it stays on screen
+  // until the admin closes it instead of passing by in a toast.
+  const [issuedPassword, setIssuedPassword] = useState<{ number: string; password: string } | null>(null);
+  const { confirmDelete, dialog: deleteDialog } = useConfirmDelete();
+
   const list = useQuery({
     queryKey: ["extensions"],
     queryFn: () => api.get<Ext[]>("/api/v1/admin/extensions"),
@@ -99,10 +124,9 @@ export function ExtensionsPage() {
         ...(password ? { portalPassword: password } : {}),
       }),
     onSuccess: (r) => {
-      toast.success(
-        r.portalPassword ? tr("Extension created. Password (portal + SIP): {{v0}}", { v0: r.portalPassword }) : "OK",
-        { duration: 15000 },
-      );
+      toast.success(tr("Extension created"));
+      // Only a password the server made up is news to the admin.
+      if (r.portalPassword && !password) setIssuedPassword({ number, password: r.portalPassword });
       setNumber("");
       setName("");
       setPassword("");
@@ -120,7 +144,10 @@ export function ExtensionsPage() {
 
   const remove = useMutation({
     mutationFn: (id: string) => api.delete(`/api/v1/admin/extensions/${id}`),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ["extensions"] }),
+    onSuccess: () => {
+      toast.success(tr("Extension deleted"));
+      void qc.invalidateQueries({ queryKey: ["extensions"] });
+    },
     onError: (e: Error) => toast.error(e.message),
   });
 
@@ -254,20 +281,29 @@ export function ExtensionsPage() {
   async function exportCsv() {
     const res = await fetch("/api/v1/admin/extensions/export", { credentials: "include" });
     if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-    const text = await res.text();
+    // The raw bytes, not text(): decoding drops the byte-order mark Excel needs
+    // to read Turkish letters.
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([text], { type: "text/csv" }));
+    a.href = URL.createObjectURL(await res.blob());
     a.download = "extensions.csv";
     a.click();
   }
 
   async function importCsv(file: File) {
     const csv = await file.text();
+    if (!looksLikeExtensionsCsv(csv)) {
+      throw new Error(tr("This is not an extensions CSV file: the first row must name the columns (number, name, …)."));
+    }
     const r = await api.post<{
       created: number;
       updated: number;
       credentials: Array<{ number: string; portalPassword: string }>;
     }>("/api/v1/admin/extensions/import", { csv });
+    if (r.created + r.updated === 0) {
+      // Every row was skipped: calling that a successful import would mislead.
+      toast.error(tr("No extension was imported. Check the numbers and names in the file."));
+      return;
+    }
     toast.success(tr("Import: +{{v0}} / ~{{v1}}", { v0: r.created, v1: r.updated }));
     // Imported extensions get a generated password (one for portal + SIP), so
     // it has to be handed to the admin — it is never shown again.
@@ -276,6 +312,32 @@ export function ExtensionsPage() {
     }
     void qc.invalidateQueries({ queryKey: ["extensions"] });
   }
+
+  const passwordPanel = issuedPassword && (
+    <div role="group" aria-label={tr("Password for extension {{v0}}", { v0: issuedPassword.number })} className="space-y-3">
+      <p className="text-sm text-[var(--text-muted)]">
+        {tr("One password for portal login and SIP. It is shown only now: copy it before closing.")}
+      </p>
+      <div className="flex items-start gap-2">
+        <code className="block min-w-0 flex-1 break-all rounded-lg border border-[var(--border)] bg-[var(--bg)] p-2 font-mono text-sm">
+          {issuedPassword.password}
+        </code>
+        <IconBtn
+          icon={Copy}
+          label={tr("Copy")}
+          onClick={() => {
+            void navigator.clipboard.writeText(issuedPassword.password).then(
+              () => toast.success(tr("Copied")),
+              () => toast.error(tr("Copy failed")),
+            );
+          }}
+        />
+      </div>
+      <Button variant="solid" type="button" onClick={() => setIssuedPassword(null)}>
+        {tr("Done")}
+      </Button>
+    </div>
+  );
 
   return (
     <div>
@@ -289,7 +351,7 @@ export function ExtensionsPage() {
             <Button
               type="button"
               pending={actions.isPending("export")}
-              onClick={() => void actions.run("export", () => exportCsv().catch((e) => toast.error(String(e))))}
+              onClick={() => void actions.run("export", () => exportCsv().catch((e: Error) => toast.error(e.message)))}
             >
               <Download size={16} />
               {tr("Export CSV")}
@@ -307,7 +369,7 @@ export function ExtensionsPage() {
                   const f = e.target.files?.[0];
                   e.target.value = "";
                   if (f) {
-                    void actions.run("import", () => importCsv(f).catch((err) => toast.error(String(err))));
+                    void actions.run("import", () => importCsv(f).catch((err: Error) => toast.error(err.message)));
                   }
                 }}
               />
@@ -356,6 +418,9 @@ export function ExtensionsPage() {
           </Button>
         }
       >
+        {list.isError ? (
+          <LoadError onRetry={() => void list.refetch()} />
+        ) : (
         <table className="table">
           <thead>
             <tr>
@@ -401,7 +466,9 @@ export function ExtensionsPage() {
                       pending={remove.isPending && remove.variables === e.id}
                       onClick={() => {
                         if (remove.isPending && remove.variables === e.id) return;
-                        remove.mutate(e.id);
+                        confirmDelete(tr("extension {{v0}} — {{v1}}", { v0: e.number, v1: e.name }), () =>
+                          remove.mutate(e.id),
+                        );
                       }}
                     />
                   </div>
@@ -410,7 +477,10 @@ export function ExtensionsPage() {
             ))}
           </tbody>
         </table>
+        )}
       </SectionCard>
+      {deleteDialog}
+
 
       <Modal
         open={addOpen}
@@ -476,8 +546,8 @@ export function ExtensionsPage() {
               value={editRecording}
               onValueChange={setEditRecording}
               options={[
-                { value: "off", label: "off" },
-                { value: "always", label: "always" },
+                { value: "off", label: tr("Off") },
+                { value: "always", label: tr("Always") },
                 { value: "external", label: tr("external only") },
               ]}
             />
@@ -564,12 +634,7 @@ export function ExtensionsPage() {
                     onValueChange={(next) =>
                       setFwdRules((rs) => rs.map((x, j) => (j === i ? { ...x, condition: next } : x)))
                     }
-                    options={[
-                      { value: "always", label: "always" },
-                      { value: "noanswer", label: "noanswer" },
-                      { value: "busy", label: "busy" },
-                      { value: "chanunavail", label: "chanunavail" },
-                    ]}
+                    options={FWD_CONDITIONS.map((c) => ({ value: c.value, label: tr(c.label) }))}
                   />
                   <input
                     className="input w-24"
@@ -607,8 +672,8 @@ export function ExtensionsPage() {
               [
                 ["localFixed", "Local"],
                 ["mobile", "Mobile"],
-                ["short444", "444"],
-                ["international", "Intl"],
+                ["short444", "Short numbers (444)"],
+                ["international", "International"],
                 ["outboundBlocked", "Block outbound"],
                 ["recording", "Allow recording"],
               ] as const
@@ -623,6 +688,14 @@ export function ExtensionsPage() {
             <Checkbox checked={mobileFwd} onCheckedChange={setMobileFwd} label={tr("Mobile forward OK")} />
             <Checkbox checked={listenRec} onCheckedChange={setListenRec} label={tr("Listen recordings")} />
           </div>
+          {passwordPanel ? (
+            <div className="rounded border border-[var(--border)] p-3">
+              <div className="mb-2 text-sm font-medium">
+                {tr("Password for extension {{v0}}", { v0: edit.number })}
+              </div>
+              {passwordPanel}
+            </div>
+          ) : null}
           <div className="flex flex-wrap gap-2">
             <Button
               disabled={!!passwordProblem(editPassword)}
@@ -644,11 +717,9 @@ export function ExtensionsPage() {
                     const r = await api.post<{ portalPassword: string }>(
                       `/api/v1/admin/extensions/${edit.id}/reset-password`,
                     );
-                    toast.success(tr("New password (portal + SIP): {{v0}}", { v0: r.portalPassword }), {
-                      duration: 15000,
-                    });
+                    setIssuedPassword({ number: edit.number, password: r.portalPassword });
                   } catch (e) {
-                    toast.error(String(e));
+                    toast.error((e as Error).message);
                   }
                 })
               }
@@ -659,6 +730,18 @@ export function ExtensionsPage() {
               {t("common.cancel", { defaultValue: "Cancel" })}
             </Button>
           </div>
+        </Modal>
+      )}
+      {/* With the editor open the password is shown inside it: a second dialog would close the editor and drop unsaved changes. */}
+      {issuedPassword && !edit && (
+        <Modal
+          open
+          onOpenChange={(next) => {
+            if (!next) setIssuedPassword(null);
+          }}
+          title={tr("Password for extension {{v0}}", { v0: issuedPassword.number })}
+        >
+          {passwordPanel}
         </Modal>
       )}
     </div>

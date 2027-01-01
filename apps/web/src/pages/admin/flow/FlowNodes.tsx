@@ -176,14 +176,14 @@ export const FlowNode = memo(function FlowNode({ id, data, selected }: NodeProps
           type="target"
           position={Position.Left}
           style={{ left: leftInset(kind) }}
-          className="!h-2.5 !w-2.5 !border-white !bg-[var(--node-color)]"
+          className="flow-node-handle !h-2.5 !w-2.5 !border-white !bg-[var(--node-color)]"
         />
       )}
       <div className="relative flex items-center gap-1.5">
         <span className="flow-node-icon">
           <NodeIcon type={type} size={18} />
         </span>
-        <span className="text-[10px] font-semibold uppercase tracking-wide text-[var(--node-color)]">
+        <span className="flow-node-caption text-[10px] font-semibold uppercase tracking-wide">
           {nodeShortTitle(type)}
         </span>
       </div>
@@ -198,7 +198,7 @@ export const FlowNode = memo(function FlowNode({ id, data, selected }: NodeProps
           type="source"
           position={Position.Right}
           style={{ top: `${exitY(i) * 100}%`, right: rightInset(kind, exitY(i), h) }}
-          className="!h-2.5 !w-2.5 !border-white !bg-[var(--node-color)]"
+          className="flow-node-handle !h-2.5 !w-2.5 !border-white !bg-[var(--node-color)]"
           title={exitId}
         />
       ))}

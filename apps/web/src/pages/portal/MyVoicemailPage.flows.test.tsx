@@ -70,7 +70,11 @@ vi.mock("../../lib/api", () => ({
     delete: (...a: unknown[]) => del(...a),
   },
 }));
-vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (k: string) => k }) }));
+// The shared load-error block imports the real i18n module, which needs the real initReactI18next.
+vi.mock("react-i18next", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("react-i18next")>();
+  return { ...actual, useTranslation: () => ({ t: (k: string) => k }) };
+});
 vi.mock("sonner", () => ({
   toast: { error: (...a: unknown[]) => toastError(...a), success: (...a: unknown[]) => toastSuccess(...a) },
 }));
@@ -133,6 +137,16 @@ describe("MyVoicemailPage", () => {
     renderPage();
     expect(await screen.findByRole("status")).toHaveTextContent("portal.voicemailEmpty");
     expect(screen.queryByText(/\//)).not.toBeInTheDocument();
+  });
+
+  it("shows a load error with a retry, not the empty mailbox, when the request fails", async () => {
+    get.mockRejectedValueOnce(new Error("Internal error"));
+    renderPage();
+    const alert = await screen.findByRole("alert");
+    expect(screen.queryByText("portal.voicemailEmpty")).not.toBeInTheDocument();
+    await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("300")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("renders no list while loading", () => {

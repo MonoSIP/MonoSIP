@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -20,7 +20,16 @@ vi.mock("react-router-dom", async (importOriginal) => {
   return { ...actual, useNavigate: () => navigate };
 });
 vi.mock("../../lib/phone-context", () => ({ usePhoneOptional: () => phoneCtx.current }));
-vi.mock("../../i18n", () => ({ setAppLocale: (...a: unknown[]) => setLocale(...a) }));
+vi.mock("../../i18n", () => ({
+  setAppLocale: (...a: unknown[]) => setLocale(...a),
+  // Stands in for a translation, so a test can tell translated copy from raw text.
+  tr: (text: string, vars?: Record<string, string>) =>
+    text === "Current password is incorrect"
+      ? "tr:wrong-current"
+      : text === "Forward target extension does not exist"
+        ? "tr:no-such-extension"
+        : text.replace(/\{\{(\w+)\}\}/g, (_m, name: string) => vars?.[name] ?? ""),
+}));
 
 const get = vi.fn();
 const put = vi.fn();
@@ -126,7 +135,7 @@ beforeEach(() => {
 describe("MySettingsPage password", () => {
   it("keeps save disabled under 8 characters", async () => {
     renderPage();
-    const pw = within(card("auth.password")).getByLabelText("auth.password");
+    const pw = within(card("auth.password")).getByLabelText("New password");
     await userEvent.type(pw, "1234567");
     expect(within(card("auth.password")).getByRole("button", { name: "common.save" })).toBeDisabled();
   });
@@ -136,12 +145,37 @@ describe("MySettingsPage password", () => {
     phoneCtx.current = { phone: { connect, loadPreferredDevices: vi.fn() }, inCall: false };
     renderPage();
     const box = card("auth.password");
-    await userEvent.type(within(box).getByLabelText("auth.password"), "newsecret1");
+    await userEvent.type(within(box).getByLabelText("Current password"), "oldsecret1");
+    await userEvent.type(within(box).getByLabelText("New password"), "newsecret1");
     await userEvent.click(within(box).getByRole("button", { name: "common.save" }));
-    await waitFor(() => expect(patch).toHaveBeenCalledWith("/api/v1/me/password", { password: "newsecret1" }));
+    await waitFor(() => expect(patch).toHaveBeenCalledWith("/api/v1/me/password", { currentPassword: "oldsecret1", password: "newsecret1" }));
     await waitFor(() => expect(connect).toHaveBeenCalledWith(expect.objectContaining({ extension: "101" })));
-    expect(toastSuccess).toHaveBeenCalledWith("OK");
-    expect(within(box).getByLabelText("auth.password")).toHaveValue("");
+    expect(toastSuccess).toHaveBeenCalledWith("Password changed");
+    expect(within(box).getByLabelText("New password")).toHaveValue("");
+    expect(within(box).getByLabelText("Current password")).toHaveValue("");
+  });
+
+  it("asks for the current password: save stays disabled until it is given", async () => {
+    renderPage();
+    const box = card("auth.password");
+    const save = within(box).getByRole("button", { name: "common.save" });
+    await userEvent.type(within(box).getByLabelText("New password"), "newsecret1");
+    expect(save).toBeDisabled();
+    await userEvent.type(within(box).getByLabelText("Current password"), "o");
+    expect(save).toBeEnabled();
+  });
+
+  it("shows a wrong current password in the user's language and keeps both fields", async () => {
+    patch.mockRejectedValue(new Error("Current password is incorrect"));
+    renderPage();
+    const box = card("auth.password");
+    await userEvent.type(within(box).getByLabelText("Current password"), "guess");
+    await userEvent.type(within(box).getByLabelText("New password"), "newsecret1");
+    await userEvent.click(within(box).getByRole("button", { name: "common.save" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("tr:wrong-current"));
+    expect(within(box).getByLabelText("Current password")).toHaveValue("guess");
+    expect(within(box).getByLabelText("New password")).toHaveValue("newsecret1");
+    expect(toastSuccess).not.toHaveBeenCalled();
   });
 
   it("does not re-register during a call", async () => {
@@ -149,9 +183,10 @@ describe("MySettingsPage password", () => {
     phoneCtx.current = { phone: { connect, loadPreferredDevices: vi.fn() }, inCall: true };
     renderPage();
     const box = card("auth.password");
-    await userEvent.type(within(box).getByLabelText("auth.password"), "newsecret1");
+    await userEvent.type(within(box).getByLabelText("Current password"), "oldsecret1");
+    await userEvent.type(within(box).getByLabelText("New password"), "newsecret1");
     await userEvent.click(within(box).getByRole("button", { name: "common.save" }));
-    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("OK"));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Password changed"));
     expect(get).not.toHaveBeenCalledWith("/api/v1/me/sip-credentials");
     expect(connect).not.toHaveBeenCalled();
   });
@@ -161,7 +196,8 @@ describe("MySettingsPage password", () => {
     phoneCtx.current = { phone: { connect: vi.fn(), loadPreferredDevices: vi.fn() }, inCall: false };
     renderPage();
     const box = card("auth.password");
-    await userEvent.type(within(box).getByLabelText("auth.password"), "newsecret1");
+    await userEvent.type(within(box).getByLabelText("Current password"), "oldsecret1");
+    await userEvent.type(within(box).getByLabelText("New password"), "newsecret1");
     await userEvent.click(within(box).getByRole("button", { name: "common.save" }));
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("no creds"));
   });
@@ -170,10 +206,11 @@ describe("MySettingsPage password", () => {
     patch.mockRejectedValue(new Error("too weak"));
     renderPage();
     const box = card("auth.password");
-    await userEvent.type(within(box).getByLabelText("auth.password"), "newsecret1");
+    await userEvent.type(within(box).getByLabelText("Current password"), "oldsecret1");
+    await userEvent.type(within(box).getByLabelText("New password"), "newsecret1");
     await userEvent.click(within(box).getByRole("button", { name: "common.save" }));
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("too weak"));
-    expect(within(box).getByLabelText("auth.password")).toHaveValue("newsecret1");
+    expect(within(box).getByLabelText("New password")).toHaveValue("newsecret1");
   });
 });
 
@@ -227,19 +264,91 @@ describe("MySettingsPage forwarding", () => {
     expect(screen.queryByRole("option", { name: "Mobile / external" })).not.toBeInTheDocument();
   });
 
-  it("sends an emptied extension number as null", async () => {
+  it("refuses an empty or non-numeric extension target, naming the rule, and sends nothing", async () => {
     renderPage();
     const box = card("Call forwarding");
     await choose(within(box).getAllByRole("combobox")[0]!, "Extension");
-    const input = within(box).getByLabelText("Extension number");
-    await userEvent.type(input, "2");
-    await userEvent.clear(input);
+    const save = within(box).getByRole("button", { name: "Save forwarding" });
+    await userEvent.click(save);
+    expect(toastError).toHaveBeenLastCalledWith("No answer: enter an extension number (2 to 6 digits)");
+    await userEvent.type(within(box).getByLabelText("Extension number"), "abc!!");
+    await userEvent.click(save);
+    expect(toastError).toHaveBeenCalledTimes(2);
+    expect(put).not.toHaveBeenCalled();
+    expect(toastSuccess).not.toHaveBeenCalled();
+  });
+
+  it("refuses an external target that is not a phone number, naming the rule", async () => {
+    seed({ me: { dnd: false, mobileForwardAllowed: true } });
+    renderPage();
+    const box = card("Call forwarding");
+    const selects = within(box).getAllByRole("combobox");
+    await choose(selects[1]!, "Mobile / external");
+    await userEvent.type(await within(box).findByLabelText("Mobile number"), "abc!!");
+    await userEvent.click(within(box).getByRole("button", { name: "Save forwarding" }));
+    expect(toastError).toHaveBeenCalledWith("Busy: enter a phone number (digits only, at least 3)");
+    expect(put).not.toHaveBeenCalled();
+  });
+
+  it("sends a pasted phone number without its spaces, dashes and brackets", async () => {
+    seed({ me: { dnd: false, mobileForwardAllowed: true } });
+    renderPage();
+    const box = card("Call forwarding");
+    await choose(within(box).getAllByRole("combobox")[2]!, "Mobile / external");
+    const input = await within(box).findByLabelText("Mobile number");
+    await userEvent.click(input);
+    await userEvent.paste("+90 (532) 111-22 33");
     await userEvent.click(within(box).getByRole("button", { name: "Save forwarding" }));
     await waitFor(() => expect(put).toHaveBeenCalled());
-    expect((put.mock.calls[0]![1] as Array<Record<string, unknown>>)[0]).toMatchObject({
-      destType: "extension",
-      destId: null,
+    expect((put.mock.calls[0]![1] as Array<Record<string, unknown>>)[2]).toMatchObject({
+      condition: "chanunavail",
+      destType: "external",
+      destId: "+905321112233",
     });
+  });
+
+  it("refuses a ring time outside 5 to 120 seconds", async () => {
+    renderPage();
+    const box = card("Call forwarding");
+    const ring = within(box).getByLabelText("Ring seconds");
+    const save = within(box).getByRole("button", { name: "Save forwarding" });
+    for (const bad of ["2", "500", "7.5"]) {
+      await userEvent.clear(ring);
+      await userEvent.type(ring, bad);
+      await userEvent.click(save);
+      expect(toastError).toHaveBeenLastCalledWith("No answer: ring seconds must be between 5 and 120");
+    }
+    expect(toastError).toHaveBeenCalledTimes(3);
+    expect(put).not.toHaveBeenCalled();
+  });
+
+  it("keeps a target the administrator stored by id and leaves other rules' hidden ring time alone", async () => {
+    const id = "0b9f6c1e-2a4d-4c8b-9e1f-3d5a7b9c1e2f";
+    seed({
+      forwarding: [
+        { id: "f1", condition: "busy", ringSeconds: 1, destType: "extension", destId: id },
+        { id: "f2", condition: "chanunavail", ringSeconds: 5, destType: "voicemail", destId: "  " },
+      ],
+    });
+    renderPage();
+    const box = card("Call forwarding");
+    expect(await within(box).findByDisplayValue(id)).toBeInTheDocument();
+    await userEvent.click(within(box).getByRole("button", { name: "Save forwarding" }));
+    await waitFor(() => expect(put).toHaveBeenCalled());
+    const rows = put.mock.calls[0]![1] as Array<Record<string, unknown>>;
+    expect(rows[1]).toMatchObject({ condition: "busy", destType: "extension", destId: id });
+    expect(rows[2]).toMatchObject({ condition: "chanunavail", destId: null });
+  });
+
+  it("shows the server's refusal as an error, in the user's language when it is a known one", async () => {
+    put.mockRejectedValue(new Error("Forward target extension does not exist"));
+    renderPage();
+    const box = card("Call forwarding");
+    await choose(within(box).getAllByRole("combobox")[0]!, "Extension");
+    await userEvent.type(within(box).getByLabelText("Extension number"), "799999");
+    await userEvent.click(within(box).getByRole("button", { name: "Save forwarding" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("tr:no-such-extension"));
+    expect(toastSuccess).not.toHaveBeenCalled();
   });
 
   it("toasts a failed forwarding save", async () => {
@@ -247,6 +356,20 @@ describe("MySettingsPage forwarding", () => {
     renderPage();
     await userEvent.click(within(card("Call forwarding")).getByRole("button", { name: "Save forwarding" }));
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("bad dest"));
+    expect(toastSuccess).not.toHaveBeenCalled();
+  });
+
+  it("cannot start a second forwarding save while one is in flight", async () => {
+    let release!: (v: unknown) => void;
+    put.mockImplementation(() => new Promise((resolve) => (release = resolve)));
+    renderPage();
+    const save = within(card("Call forwarding")).getByRole("button", { name: "Save forwarding" });
+    await userEvent.click(save);
+    await waitFor(() => expect(save).toBeDisabled());
+    await userEvent.click(save);
+    expect(put).toHaveBeenCalledTimes(1);
+    await act(async () => release({}));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Forwarding saved"));
   });
 });
 
@@ -310,6 +433,24 @@ describe("MySettingsPage voicemail greeting", () => {
     await waitFor(() =>
       expect(put).toHaveBeenCalledWith("/api/v1/me/voicemail-greeting", { text: "", voice: "male", language: "en" }),
     );
+  });
+
+  it("says the greeting is being generated while the save runs, and cannot be sent twice", async () => {
+    let release!: (v: unknown) => void;
+    put.mockImplementation(() => new Promise((resolve) => (release = resolve)));
+    renderPage();
+    const box = card("portal.voicemailGreeting");
+    expect(within(box).queryByRole("status")).not.toBeInTheDocument();
+    await userEvent.click(within(box).getByRole("button", { name: "common.save" }));
+    expect(await within(box).findByRole("status")).toHaveTextContent("portal.greetingGenerating");
+    const busy = within(box).getByRole("button", { name: "portal.greetingSaving" });
+    expect(busy).toBeDisabled();
+    await userEvent.click(busy);
+    expect(put).toHaveBeenCalledTimes(1);
+    await act(async () => release({}));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("portal.greetingSaved"));
+    expect(within(box).queryByRole("status")).not.toBeInTheDocument();
+    expect(within(box).getByRole("button", { name: "common.save" })).toBeEnabled();
   });
 
   it("toasts a failed greeting save", async () => {

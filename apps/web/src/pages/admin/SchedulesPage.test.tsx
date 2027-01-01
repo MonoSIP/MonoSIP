@@ -131,6 +131,39 @@ describe("SchedulesPage list and create", () => {
     expect(await screen.findByRole("dialog", { name: "Schedule details" })).toBeInTheDocument();
     expect(toastSuccess).toHaveBeenCalledWith("common.created");
     expect(screen.getByLabelText("schedules.name")).toHaveValue("Weekend");
+    // A new schedule starts on the one destination type that needs no target.
+    expect(apiPost).toHaveBeenCalledWith(
+      "/api/v1/admin/schedules",
+      expect.objectContaining({ name: "Weekend", openDestType: "hangup", closedDestType: "hangup" }),
+    );
+  });
+
+  it("refuses to create a schedule without a name", async () => {
+    renderPage(<SchedulesPage />);
+    const user = ue();
+    await user.click(await screen.findByRole("button", { name: "common.create" }));
+    const dialog = await screen.findByRole("dialog", { name: "Create schedule" });
+    fireEvent.change(within(dialog).getByLabelText("schedules.newName"), { target: { value: "   " } });
+    await user.click(within(dialog).getByRole("button", { name: "common.create" }));
+    expect(toastError).toHaveBeenCalledWith("Enter a name for the schedule.");
+    expect(apiPost).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog", { name: "Create schedule" })).toBeInTheDocument();
+  });
+
+  it("says the list could not be loaded instead of showing the empty state, and retries", async () => {
+    const ok = apiGet.getMockImplementation()!;
+    let fail = true;
+    apiGet.mockImplementation(async (path: string) => {
+      if (fail && path === "/api/v1/admin/schedules") throw new Error("boom");
+      return ok(path);
+    });
+    renderPage(<SchedulesPage />);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Could not load this list");
+    expect(screen.queryByText("schedules.empty")).toBeNull();
+    fail = false;
+    await ue().click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Office")).toBeInTheDocument();
   });
 
   it("toasts the create error and keeps the form", async () => {
@@ -139,6 +172,7 @@ describe("SchedulesPage list and create", () => {
     const user = ue();
     await user.click(await screen.findByRole("button", { name: "common.create" }));
     const dialog = await screen.findByRole("dialog", { name: "Create schedule" });
+    fireEvent.change(within(dialog).getByLabelText("schedules.newName"), { target: { value: "Office" } });
     await user.click(within(dialog).getByRole("button", { name: "common.create" }));
     // Regression: create had no error handler.
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("Name taken"));
@@ -152,6 +186,7 @@ describe("SchedulesPage list and create", () => {
     const user = ue();
     await user.click(await screen.findByRole("button", { name: "common.create" }));
     const dialog = await screen.findByRole("dialog", { name: "Create schedule" });
+    fireEvent.change(within(dialog).getByLabelText("schedules.newName"), { target: { value: "Slow" } });
     await user.click(within(dialog).getByRole("button", { name: "common.create" }));
     await waitFor(() => expect(apiPost).toHaveBeenCalledTimes(1));
     fireEvent.submit(within(dialog).getByLabelText("schedules.newName").closest("form")!);
@@ -172,6 +207,7 @@ describe("SchedulesPage delete", () => {
     await waitFor(() => expect(apiDelete).toHaveBeenCalledWith("/api/v1/admin/schedules/s2"));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
     await waitFor(() => expect(count("/api/v1/admin/schedules")).toBe(2));
+    expect(toastSuccess).toHaveBeenCalledWith("Schedule deleted");
   });
 
   it("cancels the confirmation without deleting", async () => {
@@ -197,6 +233,9 @@ describe("SchedulesPage delete", () => {
     // Regression: remove had no error handler.
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("Used by a route"));
     expect(apiDelete).toHaveBeenCalledWith("/api/v1/admin/schedules/s1");
+    expect(toastSuccess).not.toHaveBeenCalled();
+    // The list is read again after a refusal too: the schedule may already be gone.
+    await waitFor(() => expect(count("/api/v1/admin/schedules")).toBe(2));
   });
 
   it("ignores a repeat confirm while the delete is pending", async () => {
@@ -231,7 +270,9 @@ describe("SchedulesPage editor", () => {
     const dialog = await openEditor("Office");
     expect(within(dialog).getByLabelText("schedules.name")).toHaveValue("Office");
     expect(within(dialog).getByLabelText("schedules.timezone")).toBeDisabled();
-    expect(await within(dialog).findByText("open")).toBeInTheDocument();
+    // The current state is named in words, not as the stored value.
+    expect(await within(dialog).findByText("Open")).toBeInTheDocument();
+    expect(within(dialog).queryByText("open")).toBeNull();
     expect(within(dialog).getAllByLabelText("schedules.from").map((i) => (i as HTMLInputElement).value)).toEqual([
       "09:00",
       "12:00",
@@ -275,6 +316,7 @@ describe("SchedulesPage editor", () => {
     // Delete the second range (rows' delete buttons come first, the footer delete is last).
     await user.click(within(dialog).getAllByRole("button", { name: "common.delete" })[1]!);
     // Lunch → IVR flow "Main IVR"; holiday → external number.
+    await pickOption(within(dialog).getAllByRole("combobox", { name: "Type" })[1]!, "IVR flow");
     await pickOption(within(dialog).getAllByRole("combobox", { name: "Target" })[1]!, "Main IVR");
     await pickOption(within(dialog).getAllByRole("combobox", { name: "Type" })[3]!, "External number");
     fireEvent.change(within(dialog).getByLabelText("Number"), { target: { value: "+905551112233" } });
@@ -312,14 +354,139 @@ describe("SchedulesPage editor", () => {
     const body = apiPatch.mock.calls[0]![1] as { ranges: Array<{ dayOfWeek: number; status: string }> };
     expect(new Set(body.ranges.map((r) => r.dayOfWeek))).toEqual(new Set([1, 2, 3, 4, 5]));
     expect(body.ranges.filter((r) => r.status === "lunch")).toHaveLength(5);
-    // Night has no destinations stored: defaults are sent.
+    // Night has no destinations stored: none is turned into a type that needs a target.
     expect(apiPatch.mock.calls[0]![1]).toMatchObject({
-      openDestType: "queue",
+      openDestType: "hangup",
       openDestId: null,
-      lunchDestType: "flow",
-      closedDestType: "voicemail",
+      lunchDestType: "hangup",
+      lunchDestId: null,
+      closedDestType: "hangup",
+      closedDestId: null,
       holidayDestType: "hangup",
+      holidayDestId: null,
     });
+  });
+
+  it("opens a schedule stored with a target but no type as the flow its calls go to, and saves it unchanged", async () => {
+    schedules = [
+      { id: "s5", name: "Legacy", overrideMode: "auto", openDestId: "f1", closedDestId: "f1", ranges: [] } as Sched,
+    ];
+    renderPage(<SchedulesPage />);
+    const dialog = await openEditor("Legacy");
+    const types = within(dialog).getAllByRole("combobox", { name: "Type" });
+    expect(types.map((c) => c.textContent)).toEqual(["IVR flow", "IVR flow", "IVR flow", "IVR flow"]);
+    await waitFor(() =>
+      expect(within(dialog).getAllByRole("combobox", { name: "Target" }).map((c) => c.textContent)).toEqual([
+        "Main IVR",
+        "Main IVR",
+        "Main IVR",
+        "Main IVR",
+      ]),
+    );
+    await ue().click(within(dialog).getByRole("button", { name: "common.save" }));
+    await waitFor(() => expect(apiPatch).toHaveBeenCalled());
+    // Lunch and holiday had no type of their own: they follow the closed destination, as calls do.
+    expect(apiPatch.mock.calls[0]![1]).toMatchObject({
+      openDestType: "flow",
+      openDestId: "f1",
+      lunchDestType: "flow",
+      lunchDestId: "f1",
+      closedDestType: "flow",
+      closedDestId: "f1",
+      holidayDestType: "flow",
+      holidayDestId: "f1",
+    });
+  });
+
+  it("opens a schedule with neither type nor target as Hangup, and keeps lunch and holiday types of their own", async () => {
+    schedules = [
+      {
+        id: "s6",
+        name: "Bare",
+        overrideMode: "auto",
+        lunchDestType: "queue",
+        lunchDestId: "800",
+        holidayDestType: "external",
+        ranges: [],
+      } as Sched,
+    ];
+    renderPage(<SchedulesPage />);
+    const dialog = await openEditor("Bare");
+    expect(within(dialog).getAllByRole("combobox", { name: "Type" }).map((c) => c.textContent)).toEqual([
+      "Hangup",
+      "Queue",
+      "Hangup",
+      "External number",
+    ]);
+    await ue().click(within(dialog).getByRole("button", { name: "common.save" }));
+    await waitFor(() => expect(apiPatch).toHaveBeenCalled());
+    expect(apiPatch.mock.calls[0]![1]).toMatchObject({
+      openDestType: "hangup",
+      openDestId: null,
+      lunchDestType: "queue",
+      lunchDestId: "800",
+      closedDestType: "hangup",
+      closedDestId: null,
+      holidayDestType: "external",
+      holidayDestId: null,
+    });
+  });
+
+  it("shows a state it does not know as stored", async () => {
+    const ok = apiGet.getMockImplementation()!;
+    apiGet.mockImplementation(async (path: string) =>
+      path.endsWith("/status") ? { status: "maintenance", at: "now" } : ok(path),
+    );
+    renderPage(<SchedulesPage />);
+    const dialog = await openEditor("Office");
+    expect(await within(dialog).findByText("maintenance")).toBeInTheDocument();
+  });
+
+  it("ignores a repeat save while the first is pending", async () => {
+    const d = deferred<unknown>();
+    apiPatch.mockReturnValue(d.promise);
+    renderPage(<SchedulesPage />);
+    const dialog = await openEditor("Office");
+    const btn = within(dialog).getByRole("button", { name: "common.save" });
+    await ue().click(btn);
+    await waitFor(() => expect(btn).toBeDisabled());
+    // Even a press that gets past the disabled button is refused.
+    invokeClick(btn);
+    expect(apiPatch).toHaveBeenCalledTimes(1);
+    d.resolve({});
+  });
+
+  it("refuses to save without a name", async () => {
+    renderPage(<SchedulesPage />);
+    const dialog = await openEditor("Office");
+    fireEvent.change(within(dialog).getByLabelText("schedules.name"), { target: { value: " " } });
+    await ue().click(within(dialog).getByRole("button", { name: "common.save" }));
+    expect(toastError).toHaveBeenCalledWith("Enter a name for the schedule.");
+    expect(apiPatch).not.toHaveBeenCalled();
+  });
+
+  it("refuses to save a range that does not end after it starts, marking its times", async () => {
+    renderPage(<SchedulesPage />);
+    const dialog = await openEditor("Office");
+    const from = () => within(dialog).getAllByLabelText("schedules.from");
+    const to = () => within(dialog).getAllByLabelText("schedules.to");
+    expect(to()[1]).not.toHaveAttribute("aria-invalid");
+    fireEvent.change(to()[1]!, { target: { value: "11:00" } });
+    expect(from()[1]).toHaveAttribute("aria-invalid", "true");
+    expect(to()[1]).toHaveAttribute("aria-invalid", "true");
+    expect(to()[0]).not.toHaveAttribute("aria-invalid");
+    await ue().click(within(dialog).getByRole("button", { name: "common.save" }));
+    expect(toastError).toHaveBeenCalledWith("Weekly hours, row 2: the end time must be after the start time.");
+    expect(apiPatch).not.toHaveBeenCalled();
+
+    // Equal start and end is an empty range as well.
+    fireEvent.change(to()[1]!, { target: { value: "12:00" } });
+    await ue().click(within(dialog).getByRole("button", { name: "common.save" }));
+    expect(apiPatch).not.toHaveBeenCalled();
+
+    fireEvent.change(to()[1]!, { target: { value: "12:30" } });
+    await ue().click(within(dialog).getByRole("button", { name: "common.save" }));
+    await waitFor(() => expect(apiPatch).toHaveBeenCalledTimes(1));
   });
 
   it("toasts a save error and ignores Save while pending", async () => {
@@ -449,16 +616,51 @@ describe("SchedulesPage holidays", () => {
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("Duplicate date"));
   });
 
-  it("deletes a holiday and toasts a failure", async () => {
-    renderPage(<SchedulesPage />);
-    const dialog = await openEditor("Office");
+  const deleteHoliday = async (dialog: HTMLElement, answer = "Delete") => {
     const li = within(dialog).getByText(/New Year/).closest("li") as HTMLElement;
     await ue().click(within(li).getByRole("button", { name: "common.delete" }));
+    const confirm = await screen.findByRole("alertdialog");
+    const text = confirm.textContent;
+    await ue().click(within(confirm).getByRole("button", { name: answer }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    return text;
+  };
+
+  it("asks before deleting a holiday, naming it, and deletes nothing when cancelled", async () => {
+    renderPage(<SchedulesPage />);
+    const dialog = await openEditor("Office");
+    expect(await deleteHoliday(dialog, "Cancel")).toContain("Delete holiday 2027-01-01 — New Year?");
+    expect(apiDelete).not.toHaveBeenCalled();
+  });
+
+  it("deletes a confirmed holiday and says so; a refusal shows the server's message", async () => {
+    renderPage(<SchedulesPage />);
+    const dialog = await openEditor("Office");
+    await deleteHoliday(dialog);
     await waitFor(() => expect(apiDelete).toHaveBeenCalledWith("/api/v1/admin/holidays/h1"));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Holiday deleted"));
     await waitFor(() => expect(count("/api/v1/admin/holidays")).toBe(2));
-    apiDelete.mockRejectedValueOnce(new Error("nope"));
-    await ue().click(within(li).getByRole("button", { name: "common.delete" }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Error: nope"));
+    apiDelete.mockRejectedValueOnce(new Error("Holiday not found"));
+    await deleteHoliday(dialog);
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Holiday not found"));
+    expect(toastSuccess).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(count("/api/v1/admin/holidays")).toBe(3));
+  });
+
+  it("says the holidays could not be loaded instead of showing none, and retries", async () => {
+    const ok = apiGet.getMockImplementation()!;
+    let fail = true;
+    apiGet.mockImplementation(async (path: string) => {
+      if (fail && path === "/api/v1/admin/holidays") throw new Error("boom");
+      return ok(path);
+    });
+    renderPage(<SchedulesPage />);
+    const dialog = await openEditor("Office");
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert).toHaveTextContent("Could not load this list");
+    fail = false;
+    await ue().click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await within(dialog).findByText(/New Year/)).toBeInTheDocument();
   });
 
   it("loads the Turkish holiday pack for this year and next", async () => {

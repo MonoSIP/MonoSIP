@@ -1,13 +1,14 @@
 import { execFile } from "node:child_process";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { isIP } from "node:net";
 import path from "node:path";
 import { promisify } from "node:util";
 import { eq } from "drizzle-orm";
 import { config } from "../config.js";
 import { db } from "../db/client.js";
 import { resolveExternalIp } from "../lib/external-ip.js";
-import { parseCallerId, SettingsSchema } from "@monosip/shared";
+import { parseCallerId, SettingsSchema, TRUNK_CODECS } from "@monosip/shared";
 import {
   extensions,
   trunks,
@@ -29,6 +30,7 @@ import { resolveExtensionNumber } from "./routing.js";
 import { listActiveWidgetSessions } from "../lib/widget-sessions.js";
 import { QUEUE_POSITION_SAY_LIMIT, queueAnnounceLanguage, queueLanguage, queueSoundLanguage } from "./queue-lang.js";
 import { voicemailDir, voicemailGreetingMediaId } from "../lib/voicemail-inbox.js";
+import { legacyMohDirName, mohDirName, mohSectionName } from "../lib/moh-class.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -202,16 +204,58 @@ export function singleFlight(fn: () => Promise<void>): () => Promise<void> {
  */
 const SAFE_SIP_USER = /^[A-Za-z0-9._+-]+$/;
 
+/** Dialplan line that reduces a caller number received from outside to dial characters. */
+const CALLER_NUM_FILTER = " same => n,Set(CALLERID(num)=${FILTER(0-9A-Za-z+*#,${CALLERID(num)})})";
+
 /**
  * Make a free-text value safe on one Asterisk .conf line. The config parser starts a
  * comment at every unescaped `;` (quotes do not protect it) and only understands `\;`
  * as an escape; it keeps double quotes literally, so quoting a password changed it.
- * Line breaks would start a new (injected) option, so they are dropped.
+ * Line breaks would start a new (injected) option, so control characters are dropped.
+ * Only for option values in pjsip.conf: the dialplan evaluates `${…}` and `$[…]`,
+ * so free text never goes into extensions.conf outside a comment (confComment).
  */
 export function pjsipConfValue(raw: string | null | undefined): string {
   return String(raw ?? "")
-    .replace(/[\r\n]+/g, "")
+    .replace(/[\x00-\x1f\x7f]+/g, "")
     .replace(/;/g, "\\;");
+}
+
+/**
+ * Free text for a `;` comment line. Names are labels for whoever reads the file;
+ * inside an application argument Asterisk would evaluate `${SHELL(…)}` in them.
+ */
+export function confComment(raw: string | null | undefined): string {
+  return String(raw ?? "").replace(/[\x00-\x1f\x7f\u0085\u2028\u2029]+/g, " ");
+}
+
+/** Display name inside callerid="…" <n>: no quote, angle bracket or backslash can end it. */
+function callerIdName(raw: string): string {
+  return pjsipConfValue(raw.replace(/["<>\\]/g, ""));
+}
+
+/** Host or host:port for a SIP URI or from_domain; every other character is dropped. */
+function sipHostToken(raw: string | null | undefined): string {
+  return String(raw ?? "")
+    .replace(/^\s*sip:/i, "")
+    .replace(/[^A-Za-z0-9._:[\]-]/g, "");
+}
+
+/** Address, network or host name on a permit=/deny= line. */
+const ACL_ENTRY = /^[A-Za-z0-9._:/-]+$/;
+
+const QUEUE_STRATEGIES = new Set(["ringall", "leastrecent", "fewestcalls", "rrmemory", "linear", "random"]);
+
+/**
+ * Numbers become section names and `exten =>` patterns. A row whose number is not
+ * plain digits cannot be dialled and would rewrite the file, so it is left out.
+ */
+function dialableRows<T extends { number: string }>(rows: T[], kind: string): T[] {
+  return rows.filter((r) => {
+    if (/^\d{1,16}$/.test(r.number)) return true;
+    console.warn(`[config] ${kind} ${JSON.stringify(r.number)} skipped: not a dialable number`);
+    return false;
+  });
 }
 
 /**
@@ -306,25 +350,39 @@ export function sipFromDomain(host: string): string {
 
 /**
  * Class Asterisk should play when an endpoint presses hold (`moh_suggest`).
- * Unknown or unsafe names fall back to the built-in `default` tone.
+ * An unknown name falls back to the built-in `default` tone.
  */
 export function holdMusicSuggest(
   raw: string | null | undefined,
   classes: Array<{ name: string }>,
 ): string {
   const name = String(raw ?? "").trim();
-  if (name && !/[\r\n;]/.test(name) && classes.some((c) => c.name === name)) return name;
-  return "default";
+  return name && classes.some((c) => c.name === name) ? mohSectionName(name) : "default";
 }
 
+let lastMohFiles: string | null = null;
+let mohFilesDirty = false;
+
 /**
- * A hold-music class name that is safe as a musiconhold.conf section and as a
- * dialplan argument (StartMusicOnHold(...), musicclass=). Admins name classes
- * freely; "Jazz; lobby" cut the section header and the queue lines.
+ * Force a hold-music reload on the next config write. Uploading or deleting a
+ * track leaves musiconhold_monosip.conf unchanged, and Asterisk only scans a class
+ * directory when res_musiconhold reloads.
  */
-export function safeMohClassName(name: string | null | undefined): string | null {
-  const n = String(name ?? "").trim();
-  return n && !/[\r\n;[\](),]/.test(n) ? n : null;
+export function markMohFilesChanged(): void {
+  mohFilesDirty = true;
+}
+
+/** Names, sizes and times of every track, to notice uploads and deletions. */
+async function mohFilesFingerprint(mohRoot: string, dirNames: string[]): Promise<string> {
+  const parts: string[] = [];
+  for (const d of dirNames) {
+    const files = await readdir(path.join(mohRoot, d)).catch(() => [] as string[]);
+    for (const f of files.sort()) {
+      const st = await stat(path.join(mohRoot, d, f)).catch(() => null);
+      parts.push(`${d}/${f}:${st?.size}:${st?.mtimeMs}`);
+    }
+  }
+  return parts.join("\n");
 }
 
 /** Which generated config files changed in this write. */
@@ -503,11 +561,11 @@ async function writeAsteriskConfigNow(): Promise<void> {
   await ensureDir(config.recordingsDir);
   await chmod(config.recordingsDir, 0o777).catch(() => undefined);
 
-  const exts = await db.select().from(extensions);
+  const exts = dialableRows(await db.select().from(extensions), "extension");
   const trks = await db.select().from(trunks).where(eq(trunks.enabled, true));
-  const qs = await db.select().from(queues);
+  const qs = dialableRows(await db.select().from(queues), "queue");
   const qMembers = await db.select().from(queueMembers);
-  const rgs = await db.select().from(ringGroups);
+  const rgs = dialableRows(await db.select().from(ringGroups), "ring group");
   const rgMembers = await db.select().from(ringGroupMembers);
   const inbound = await db.select().from(inboundRoutes);
   const outbound = await db.select().from(outboundRoutes);
@@ -629,9 +687,9 @@ async function writeAsteriskConfigNow(): Promise<void> {
         ...(sec.sipIpAllowlist ?? []).map((s) => s.trim()).filter(Boolean),
         ...config.localNets,
         ...loopback,
-        ...trks.map((t) => t.host).filter(Boolean),
+        ...trks.map((t) => sipHostToken(t.host)),
       ]),
-    ];
+    ].filter((a) => ACL_ENTRY.test(a));
     const deny = (sec.sipIpDenylist ?? []).map((s) => s.trim()).filter(Boolean);
     // Panel / fail2ban / login bans → SIP deny
     let banDeny: string[] = [];
@@ -647,7 +705,9 @@ async function writeAsteriskConfigNow(): Promise<void> {
       /* ignore */
     }
     const loopbackDeny = new Set(["127.0.0.1", "127.0.0.1/32", "::1", "::1/128"]);
-    const allDeny = [...new Set([...deny, ...banDeny])].filter((d) => !loopbackDeny.has(d));
+    const allDeny = [...new Set([...deny, ...banDeny])].filter(
+      (d) => !loopbackDeny.has(d) && ACL_ENTRY.test(d),
+    );
     const hasAllowlist = (sec.sipIpAllowlist ?? []).some((s) => s.trim());
     if (hasAllowlist || allDeny.length > 0) {
       sipAclName = "monosip_sip_acl";
@@ -704,7 +764,7 @@ async function writeAsteriskConfigNow(): Promise<void> {
     // One endpoint cannot do both — webrtc=yes forces DTLS/AVPF and silent Linksys/PAP2 media.
     const id = ext.number;
     const idW = webrtcEndpointId(id);
-    const display = pjsipConfValue((ext.name || id).replace(/"/g, ""));
+    const display = callerIdName(ext.name || id);
     const aclLine = sipAclName ? [`acl=${sipAclName}`] : [];
     // Docker/NineDeploy: Asterisk's NIC is 172.x. Keep phone LANs out of
     // LOCAL_NETS when phones reach EXTERNAL_IP via Docker NAT — otherwise Via
@@ -799,7 +859,8 @@ async function writeAsteriskConfigNow(): Promise<void> {
   try {
     const guests = await listActiveWidgetSessions();
     for (const g of guests) {
-      if (!g.password) continue;
+      // The SIP user is a section name; anything but an identifier is not ours.
+      if (!g.password || !/^[A-Za-z0-9_-]+$/.test(g.sipUser)) continue;
       const id = g.sipUser;
       pjsip.push(
         `[${id}]`,
@@ -821,9 +882,9 @@ async function writeAsteriskConfigNow(): Promise<void> {
         "media_encryption=dtls",
         "media_use_received_transport=yes",
         "rtp_timeout=60",
-        `set_var=MONOSIP_WIDGET_NUM=${g.widgetNumber}`,
-        `set_var=MONOSIP_WIDGET_MAX=${g.maxCallSeconds}`,
-        g.callerName ? `callerid="${pjsipConfValue(g.callerName.replace(/"/g, ""))}" <${id}>` : `callerid=Web <${id}>`,
+        `set_var=MONOSIP_WIDGET_NUM=${dialToken(g.widgetNumber)}`,
+        `set_var=MONOSIP_WIDGET_MAX=${Math.max(0, Math.trunc(Number(g.maxCallSeconds)))}`,
+        g.callerName ? `callerid="${callerIdName(g.callerName)}" <${id}>` : `callerid=Web <${id}>`,
         "",
         `[${id}]`,
         "type=auth",
@@ -854,7 +915,20 @@ async function writeAsteriskConfigNow(): Promise<void> {
         /* empty */
       }
     }
-    const codecs = ((trunk.codecs as string[]) ?? ["ulaw", "alaw"]).filter(Boolean);
+    // Stored rows are not trusted: the codec list and the address fields end up on
+    // option lines, where a line break would add options or a whole endpoint.
+    const known: readonly string[] = TRUNK_CODECS;
+    const codecs = (Array.isArray(trunk.codecs) ? (trunk.codecs as unknown[]) : [])
+      .map((c) => String(c).trim().toLowerCase())
+      .filter((c) => known.includes(c));
+    const host = sipHostToken(trunk.host).replace(/[[\]]/g, "");
+    if (!host) {
+      console.warn(`[config] trunk ${id}: no usable host — left out`);
+      continue;
+    }
+    const port = Number.isInteger(trunk.port) && trunk.port >= 1 && trunk.port <= 65535 ? trunk.port : 5060;
+    // A bare IPv6 address needs brackets in front of the port.
+    const uriHost = isIP(host) === 6 ? `[${host}]` : host;
     const tport =
       trunk.transport === "tls"
         ? "transport-tls"
@@ -862,11 +936,11 @@ async function writeAsteriskConfigNow(): Promise<void> {
           ? "transport-tcp"
           : "transport-trunk";
     const userpass = trunk.authType !== "ip";
-    const fromDomain = (trunk.fromDomain?.trim() || trunk.host).replace(/^sip:/i, "");
-    const proxy = trunk.outboundProxy?.trim() || "";
+    const fromDomain = sipHostToken(trunk.fromDomain) || host;
+    const proxy = sipHostToken(trunk.outboundProxy);
     const contactUri = proxy
-      ? `sip:${pjsipConfValue(proxy.includes(":") ? proxy : `${proxy}:${trunk.port}`)}`
-      : `sip:${pjsipConfValue(trunk.host)}:${trunk.port}`;
+      ? `sip:${proxy.includes(":") ? proxy : `${proxy}:${port}`}`
+      : `sip:${uriHost}:${port}`;
     const authId = `${id}_auth`;
     const doRegister =
       userpass && trunk.register !== false && Boolean(trunk.username) && Boolean(secret);
@@ -885,7 +959,7 @@ async function writeAsteriskConfigNow(): Promise<void> {
       ...(userpass && secret ? [`outbound_auth=${authId}`] : []),
       `aors=${id}`,
       `transport=${tport}`,
-      `from_domain=${pjsipConfValue(fromDomain)}`,
+      `from_domain=${fromDomain}`,
       ...trunkCallerLines(trunk),
       "direct_media=no",
       `moh_suggest=${holdMusic}`,
@@ -910,7 +984,7 @@ async function writeAsteriskConfigNow(): Promise<void> {
     // calls before from-trunk. Docker DNS sometimes fails for hostnames at
     // identify-apply time, so resolve to A records and match IPs. Extra hosts:
     // notes prefix "identify:1.2.3.4,5.6.7.8".
-    const identifyHosts = new Set<string>([trunk.host.replace(/^sip:/i, "").split(":")[0]]);
+    const identifyHosts = new Set<string>([isIP(host) === 6 ? host : host.split(":")[0]]);
     const notesIdentify = (trunk.notes || "").match(/identify:\s*([^\n;]+)/i);
     if (notesIdentify) {
       for (const h of notesIdentify[1].split(/[,\s]+/)) {
@@ -918,7 +992,7 @@ async function writeAsteriskConfigNow(): Promise<void> {
         if (t) identifyHosts.add(t.replace(/^sip:/i, "").split(":")[0]);
       }
     }
-    if (/verimor\.com\.tr$/i.test(trunk.host) || [...identifyHosts].some((h) => /verimor/i.test(h))) {
+    if (/verimor\.com\.tr$/i.test(host) || [...identifyHosts].some((h) => /verimor/i.test(h))) {
       for (const h of ["sip.verimor.com.tr", "sip2.verimor.com.tr", "194.49.126.26", "185.159.116.16"]) {
         identifyHosts.add(h);
       }
@@ -929,7 +1003,7 @@ async function writeAsteriskConfigNow(): Promise<void> {
     const identifyMatches = new Set<string>();
     for (const h of identifyHosts) {
       if (!h) continue;
-      if (/^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$/.test(h)) {
+      if (/^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$/.test(h) || isIP(h) === 6) {
         identifyMatches.add(h);
         continue;
       }
@@ -954,19 +1028,25 @@ async function writeAsteriskConfigNow(): Promise<void> {
       `contact=${contactUri}`,
       "qualify_frequency=60",
       "",
-      `[${id}]`,
-      "type=identify",
-      `endpoint=${id}`,
-      ...[...identifyMatches].map((h) => `match=${h}`),
-      "",
     );
+    // An identify section without match= does not load; inbound calls then reach
+    // the trunk through its registration (line=yes) only.
+    if (identifyMatches.size) {
+      pjsip.push(
+        `[${id}]`,
+        "type=identify",
+        `endpoint=${id}`,
+        ...[...identifyMatches].map((h) => `match=${h}`),
+        "",
+      );
+    }
     if (doRegister) {
       pjsip.push(
         `[${id}]`,
         "type=registration",
         `outbound_auth=${authId}`,
-        `server_uri=sip:${pjsipConfValue(trunk.host)}:${trunk.port}`,
-        `client_uri=sip:${pjsipConfValue(trunk.username)}@${pjsipConfValue(fromDomain)}`,
+        `server_uri=sip:${uriHost}:${port}`,
+        `client_uri=sip:${pjsipConfValue(trunk.username)}@${fromDomain}`,
         // Without it the Contact user is "s" and inbound INVITEs arrive as sip:s@…,
         // which the DID pattern in from-trunk does not match (404).
         // doRegister implies a non-empty username
@@ -1019,17 +1099,24 @@ async function writeAsteriskConfigNow(): Promise<void> {
     return "Hangup()";
   };
 
+  // The built-in class is defined by the base musiconhold.conf, never by a row.
+  const isDefaultMoh = (name: string) => name.trim().toLowerCase() === "default";
+  const queueMohClass = (mohId: string | null): string => {
+    const row = moh.find((m) => m.id === mohId);
+    return row && !isDefaultMoh(row.name) ? mohSectionName(row.name) : "default";
+  };
+
   const queuesConf: string[] = ["; Auto-generated by MonoSIP", ""];
   for (const q of qs) {
     const empty = queueEmptyRules(Boolean(q.joinemptyDestType));
-    const mohClass = safeMohClassName(moh.find((m) => m.id === q.mohId)?.name) ?? "default";
+    const mohClass = queueMohClass(q.mohId);
     queuesConf.push(
       `[${q.number}]`,
-      `strategy=${q.strategy}`,
-      `timeout=${q.memberTimeout}`,
+      `strategy=${QUEUE_STRATEGIES.has(q.strategy) ? q.strategy : "rrmemory"}`,
+      `timeout=${Math.max(1, q.memberTimeout)}`,
       `retry=2`,
-      `wrapuptime=${q.wrapup}`,
-      `maxlen=${q.maxCallers}`,
+      `wrapuptime=${Math.max(0, q.wrapup)}`,
+      `maxlen=${Math.max(0, q.maxCallers)}`,
       `joinempty=${empty.joinempty}`,
       `leavewhenempty=${empty.leavewhenempty}`,
       "ringinuse=no",
@@ -1070,8 +1157,9 @@ async function writeAsteriskConfigNow(): Promise<void> {
     for (const m of members) {
       const ext = exts.find((e) => e.id === m.extensionId);
       if (!ext || ext.dnd) continue;
-      queuesConf.push(`member => PJSIP/${ext.number},${m.penalty}`);
-      queuesConf.push(`member => PJSIP/${webrtcEndpointId(ext.number)},${m.penalty}`);
+      const penalty = Math.max(0, m.penalty);
+      queuesConf.push(`member => PJSIP/${ext.number},${penalty}`);
+      queuesConf.push(`member => PJSIP/${webrtcEndpointId(ext.number)},${penalty}`);
     }
     queuesConf.push("");
   }
@@ -1105,7 +1193,8 @@ async function writeAsteriskConfigNow(): Promise<void> {
     const num = (f.extensionNumber ?? "").trim();
     if (!/^\d{2,8}$/.test(num)) continue;
     extensionsConf.push(
-      `exten => ${num},1,NoOp(Flow ${pjsipConfValue(f.name)})`,
+      `; flow ${num}: ${confComment(f.name)}`,
+      `exten => ${num},1,NoOp(Flow ${num})`,
       " same => n,Gosub(monosip-blacklist,s,1)",
       ` same => n,Stasis(monosip-flow,${f.id})`,
       ` same => n,Hangup()`,
@@ -1429,7 +1518,8 @@ async function writeAsteriskConfigNow(): Promise<void> {
     if (rg.strategy === "linear" || rg.strategy === "sequence") {
       // Ring one-by-one until answer
       const lines = [
-        `exten => ${rg.number},1,NoOp(Ring group ${pjsipConfValue(rg.name)} linear)`,
+        `; ring group ${rg.number}: ${confComment(rg.name)}`,
+        `exten => ${rg.number},1,NoOp(Ring group ${rg.number} linear)`,
         " same => n,Gosub(monosip-blacklist,s,1)",
         ...(kvkkEnabled
           ? [
@@ -1449,7 +1539,8 @@ async function writeAsteriskConfigNow(): Promise<void> {
     } else {
       const dial = members.map((e) => dialExtensionTargets(e!.number)).join("&");
       extensionsConf.push(
-        `exten => ${rg.number},1,NoOp(Ring group ${pjsipConfValue(rg.name)})`,
+        `; ring group ${rg.number}: ${confComment(rg.name)}`,
+        `exten => ${rg.number},1,NoOp(Ring group ${rg.number})`,
         " same => n,Gosub(monosip-blacklist,s,1)",
         ...(kvkkEnabled
           ? [
@@ -1514,9 +1605,14 @@ async function writeAsteriskConfigNow(): Promise<void> {
     }
     qLang = queueLanguage(q.language, qLang);
     // Answer → MOH first → entry TTS → Queue (periodic position/holdtime while waiting)
-    const mohName = safeMohClassName(moh.find((m) => m.id === q.mohId)?.name) ?? "default";
+    const mohName = queueMohClass(q.mohId);
+    // Voice packs are looked up by name; only a language tag may come out of it.
+    const chanLang = (
+      q.announcePosition ? queueAnnounceLanguage(qLang, q.voice) : queueSoundLanguage(qLang, q.voice)
+    ).replace(/[^A-Za-z0-9_-]/g, "");
     const queueHead = [
-      `exten => ${q.number},1,NoOp(Queue ${pjsipConfValue(q.name)})`,
+      `; queue ${q.number}: ${confComment(q.name)}`,
+      `exten => ${q.number},1,NoOp(Queue ${q.number})`,
       " same => n,Gosub(monosip-blacklist,s,1)",
       ` same => n,Answer()`,
       // Hangup handler `h` posts the CDR if the caller leaves before Queue() returns
@@ -1524,7 +1620,7 @@ async function writeAsteriskConfigNow(): Promise<void> {
       ` same => n,Set(MONOSIP_QSTART=)`,
       // Position on: <pack>_ann so periodic say_number plays qpos/N.
       // Otherwise the voice pack itself (tr_ema / en_male, falling back to tr / en).
-      ` same => n,Set(CHANNEL(language)=${q.announcePosition ? queueAnnounceLanguage(qLang, q.voice) : queueSoundLanguage(qLang, q.voice)})`,
+      ` same => n,Set(CHANNEL(language)=${chanLang})`,
       ` same => n,Set(CHANNEL(musicclass)=${mohName})`,
       ...queueSelfPauseLines(q.number),
       ` same => n,GotoIf($["\${KVKK_DONE}" = "1"]?qkvkk)`,
@@ -1573,7 +1669,7 @@ async function writeAsteriskConfigNow(): Promise<void> {
       ...afterQueue,
     ];
     // QUEUE_PRIO channel var (set by flow VIP) is read by Queue() for priority jump
-    const queueApp = `Queue(${q.number},tT,,,${q.maxWait})`;
+    const queueApp = `Queue(${q.number},tT,,,${Math.max(0, q.maxWait)})`;
     if (q.callbackEnabled) {
       // Offer callback (TTS), hangup keeps place; job dials when agents free
       extensionsConf.push(
@@ -1662,6 +1758,7 @@ async function writeAsteriskConfigNow(): Promise<void> {
     " same => n(deny),Playback(ss-noservice)",
     " same => n,Hangup(21)",
     " same => n(ok),Set(TIMEOUT(absolute)=${IF($[\"${MONOSIP_WIDGET_MAX}\"=\"\"]?600:${MONOSIP_WIDGET_MAX})})",
+    CALLER_NUM_FILTER,
     " same => n,Stasis(monosip-inbound,${EXTEN},${CALLERID(num)})",
     " same => n,Hangup()",
     "",
@@ -1671,7 +1768,7 @@ async function writeAsteriskConfigNow(): Promise<void> {
     const widgets = await db.select().from(webWidgets).where(eq(webWidgets.enabled, true));
     for (const w of widgets) {
       extensionsConf.push(
-        `; widget ${pjsipConfValue(w.publicKey)} DID ${pjsipConfValue(w.number)} -> ${pjsipConfValue(w.destType)}:${pjsipConfValue(w.destId)}`,
+        `; widget ${confComment(w.publicKey)} DID ${confComment(w.number)} -> ${confComment(w.destType)}:${confComment(w.destId)}`,
       );
     }
   } catch {
@@ -1681,15 +1778,19 @@ async function writeAsteriskConfigNow(): Promise<void> {
   extensionsConf.push(
     "[from-trunk]",
     "exten => _X.,1,NoOp(Inbound DID ${EXTEN})",
+    // The caller number comes from the network. Reduced to dial characters it
+    // cannot add an application argument or break a comparison further on.
+    CALLER_NUM_FILTER,
     " same => n,Stasis(monosip-inbound,${EXTEN},${CALLERID(num)})",
     " same => n,Hangup()",
     // E.164 Request-URI (+90212…): "_X." never matches a leading "+", so these
     // INVITEs were answered 404. Routing compares DIDs with and without "+".
     "exten => _+X.,1,NoOp(Inbound DID ${EXTEN})",
+    CALLER_NUM_FILTER,
     " same => n,Stasis(monosip-inbound,${EXTEN},${CALLERID(num)})",
     " same => n,Hangup()",
     // Request-URI user "s" (registration without a DID in Contact): take the DID from To.
-    "exten => s,1,Set(MONOSIP_TO_DID=${CUT(CUT(PJSIP_HEADER(read,To),@,1),:,2)})",
+    "exten => s,1,Set(MONOSIP_TO_DID=${FILTER(0-9+*#,${CUT(CUT(PJSIP_HEADER(read,To),@,1),:,2)})})",
     ' same => n,GotoIf($["${MONOSIP_TO_DID}" = "" | "${MONOSIP_TO_DID}" = "s"]?nodid)',
     " same => n,Goto(from-trunk,${MONOSIP_TO_DID},1)",
     " same => n(nodid),Hangup()",
@@ -1730,7 +1831,7 @@ async function writeAsteriskConfigNow(): Promise<void> {
     "exten => h,1,NoOp(Flow dial hangup)",
     ` same => n,GotoIf($["\${MONOSIP_CDR_DONE}" = "1"]?fdone)`,
     ...qosPrepLines({ dialedTime: false, cdrDuration: true }),
-    ` same => n,Set(MONOSIP_DISP=\${IF($["\${ANSWEREDTIME}" != "" & \${ANSWEREDTIME} > 0]?ANSWER:\${IF($["\${DIALSTATUS}"=""]?NOANSWER:\${DIALSTATUS})})})`,
+    ` same => n,Set(MONOSIP_DISP=\${IF($["\${ANSWEREDTIME}" != "" & 0\${ANSWEREDTIME} > 0]?ANSWER:\${IF($["\${DIALSTATUS}"=""]?NOANSWER:\${DIALSTATUS})})})`,
     ` same => n,${internalPost(
       "cdr",
       `{"callId":"\${UNIQUEID}","caller":"\${MONOSIP_CID}","callee":"\${MONOSIP_DIAL_TARGET}","disposition":"\${MONOSIP_DISP}","billsec":\${IF($["\${ANSWEREDTIME}"!=""]?\${ANSWEREDTIME}:\${MONOSIP_BILL})},"duration":\${MONOSIP_CDRDUR},"direction":"internal","extension":"\${MONOSIP_DIAL_TARGET}","mos":"\${MONOSIP_MOS}","jitter":"\${MONOSIP_JIT}","packetLoss":"\${MONOSIP_LOSS}"}`,
@@ -1743,7 +1844,8 @@ async function writeAsteriskConfigNow(): Promise<void> {
     // "[n]": a bare N in an Asterisk pattern means [2-9], so "_trunk_." never matched
     "exten => _tru[n]k_.,1,NoOp(Trunk dial ${EXTEN})",
     " same => n,Set(TRUNK=${EXTEN:0:14})",
-    " same => n,Set(NUM=${EXTEN:15})",
+    // Routes may prepend text; only dial characters reach the Dial() argument list.
+    " same => n,Set(NUM=${FILTER(0-9A-Za-z*#+,${EXTEN:15})})",
     " same => n(dial),GosubIf($[${DIALPLAN_EXISTS(monosip-trunk-cli,${TRUNK},1)}]?monosip-trunk-cli,${TRUNK},1)",
     " same => n,Dial(PJSIP/${NUM}@${TRUNK},120)",
     // Provider failover: next trunk from MONOSIP_TRUNK_FALLBACK (set by ARI, '&'-separated)
@@ -1752,7 +1854,7 @@ async function writeAsteriskConfigNow(): Promise<void> {
     ...qosPrepLines({ dialedTime: false, cdrDuration: true }),
     ` same => n,${internalPost(
       "cdr",
-      `{"callId":"\${UNIQUEID}","caller":"\${MONOSIP_CID}","callee":"\${NUM}","disposition":"\${DIALSTATUS}","billsec":\${MONOSIP_BILL},"duration":\${MONOSIP_CDRDUR},"direction":"outbound","mos":"\${MONOSIP_MOS}","jitter":"\${MONOSIP_JIT}","packetLoss":"\${MONOSIP_LOSS}"}`,
+      `{"callId":"\${UNIQUEID}","caller":"\${MONOSIP_CID}","callee":"\${NUM}","disposition":"\${DIALSTATUS}","billsec":\${MONOSIP_BILL},"duration":\${MONOSIP_CDRDUR},"direction":"outbound","trunk":"\${TRUNK}","mos":"\${MONOSIP_MOS}","jitter":"\${MONOSIP_JIT}","packetLoss":"\${MONOSIP_LOSS}"}`,
     )}`,
     " same => n,Set(MONOSIP_CDR_DONE=1)",
     " same => n,Hangup()",
@@ -1766,10 +1868,10 @@ async function writeAsteriskConfigNow(): Promise<void> {
     "exten => h,1,NoOp(Trunk dial hangup)",
     ` same => n,GotoIf($["\${MONOSIP_CDR_DONE}" = "1"]?tdone)`,
     ...qosPrepLines({ dialedTime: false, cdrDuration: true }),
-    ` same => n,Set(MONOSIP_DISP=\${IF($["\${ANSWEREDTIME}" != "" & \${ANSWEREDTIME} > 0]?ANSWER:\${IF($["\${DIALSTATUS}"=""]?NOANSWER:\${DIALSTATUS})})})`,
+    ` same => n,Set(MONOSIP_DISP=\${IF($["\${ANSWEREDTIME}" != "" & 0\${ANSWEREDTIME} > 0]?ANSWER:\${IF($["\${DIALSTATUS}"=""]?NOANSWER:\${DIALSTATUS})})})`,
     ` same => n,${internalPost(
       "cdr",
-      `{"callId":"\${UNIQUEID}","caller":"\${MONOSIP_CID}","callee":"\${IF($["\${NUM}"=""]?\${MONOSIP_CALLEE}:\${NUM})}","disposition":"\${MONOSIP_DISP}","billsec":\${IF($["\${ANSWEREDTIME}"!=""]?\${ANSWEREDTIME}:\${MONOSIP_BILL})},"duration":\${MONOSIP_CDRDUR},"direction":"outbound","mos":"\${MONOSIP_MOS}","jitter":"\${MONOSIP_JIT}","packetLoss":"\${MONOSIP_LOSS}"}`,
+      `{"callId":"\${UNIQUEID}","caller":"\${MONOSIP_CID}","callee":"\${IF($["\${NUM}"=""]?\${MONOSIP_CALLEE}:\${NUM})}","disposition":"\${MONOSIP_DISP}","billsec":\${IF($["\${ANSWEREDTIME}"!=""]?\${ANSWEREDTIME}:\${MONOSIP_BILL})},"duration":\${MONOSIP_CDRDUR},"direction":"outbound","trunk":"\${TRUNK}","mos":"\${MONOSIP_MOS}","jitter":"\${MONOSIP_JIT}","packetLoss":"\${MONOSIP_LOSS}"}`,
     )}`,
     " same => n,Set(MONOSIP_CDR_DONE=1)",
     " same => n(tdone),NoOp(Trunk dial hangup done)",
@@ -1782,7 +1884,7 @@ async function writeAsteriskConfigNow(): Promise<void> {
     " same => n,StopMixMonitor()",
     // Prefer ANSWEREDTIME (available after bridged Dial). Omit duration when 0 so
     // /internal/recording keeps the WAV and uses file length (explicit 0 deletes).
-    ` same => n,Set(MONOSIP_RECDUR=\${IF($["\${ANSWEREDTIME}" != "" & \${ANSWEREDTIME} > 0]?\${ANSWEREDTIME}:\${IF($["\${MONOSIP_BILL}" != "" & \${MONOSIP_BILL} > 0]?\${MONOSIP_BILL}:)})})`,
+    ` same => n,Set(MONOSIP_RECDUR=\${IF($["\${ANSWEREDTIME}" != "" & 0\${ANSWEREDTIME} > 0]?\${ANSWEREDTIME}:\${IF($["\${MONOSIP_BILL}" != "" & 0\${MONOSIP_BILL} > 0]?\${MONOSIP_BILL}:)})})`,
     ` same => n,GotoIf($["\${MONOSIP_RECDUR}" = ""]?omitdur)`,
     ` same => n,${internalPost(
       "recording",
@@ -1803,13 +1905,13 @@ async function writeAsteriskConfigNow(): Promise<void> {
 
   for (const route of inbound.sort((a, b) => a.priority - b.priority)) {
     extensionsConf.push(
-      `; inbound ${pjsipConfValue(route.did)} -> ${pjsipConfValue(route.destType)}:${pjsipConfValue(route.destId)} caller=${pjsipConfValue(route.callerPattern ?? "*")}`,
+      `; inbound ${confComment(route.did)} -> ${confComment(route.destType)}:${confComment(route.destId)} caller=${confComment(route.callerPattern ?? "*")}`,
     );
   }
 
   for (const route of outbound) {
     extensionsConf.push(
-      `; outbound ${pjsipConfValue(route.name)} pattern=${pjsipConfValue(route.pattern)} trunks=${JSON.stringify(route.trunkIds)}`,
+      `; outbound ${confComment(route.name)} pattern=${confComment(route.pattern)} trunks=${confComment(JSON.stringify(route.trunkIds))}`,
     );
   }
 
@@ -1831,21 +1933,33 @@ async function writeAsteriskConfigNow(): Promise<void> {
   const mohConf = ["; MonoSIP musiconhold — generated", ""];
   const mohRoot = path.join(dir, "moh");
   await ensureDir(path.join(mohRoot, "default"));
-  const seen = new Set<string>();
+  const mohDirs = ["default"];
+  const sections = new Set<string>();
   for (const m of moh) {
-    if (!safeMohClassName(m.name)) {
-      console.warn(`[config] hold music class ${JSON.stringify(m.name)} skipped: unsafe name`);
+    // [default] comes from the base musiconhold.conf; a second one here was listed twice.
+    if (isDefaultMoh(m.name)) continue;
+    const section = mohSectionName(m.name);
+    if (sections.has(section)) {
+      console.warn(`[config] hold music class ${JSON.stringify(m.name)} skipped: duplicate of [${section}]`);
       continue;
     }
-    // safeMohClassName passed, so the name is non-empty and so is its sanitized form
-    const classDir = path.join(mohRoot, m.name.replace(/[^\w.-]/g, "_"));
+    sections.add(section);
+    const dirName = mohDirName(m.name);
+    const classDir = path.join(mohRoot, dirName);
+    // Upgrade: a class that shared the old replaced-characters directory takes its
+    // files along, unless a class with exactly that name owns the directory.
+    const legacy = legacyMohDirName(m.name);
+    if (legacy !== dirName && !moh.some((o) => mohDirName(o.name) === legacy)) {
+      await rename(path.join(mohRoot, legacy), classDir).catch(() => undefined);
+    }
     await ensureDir(classDir);
-    mohConf.push(`[${m.name}]`, "mode=files", `directory=${classDir}`, "");
-    seen.add(m.name);
+    mohConf.push(`[${section}]`, "mode=files", `directory=${classDir}`, "");
+    mohDirs.push(dirName);
   }
-  if (!seen.has("default")) {
-    mohConf.push("[default]", "mode=files", `directory=${path.join(mohRoot, "default")}`, "");
-  }
+  const mohFiles = await mohFilesFingerprint(mohRoot, mohDirs);
+  const mohFilesChanged = mohFilesDirty || mohFiles !== lastMohFiles;
+  lastMohFiles = mohFiles;
+  mohFilesDirty = false;
 
   const writeOpts = { mode: 0o644 } as const;
   /** Write a config file; true when its content actually changed. */
@@ -1863,7 +1977,7 @@ async function writeAsteriskConfigNow(): Promise<void> {
     acl: await put("acl_monosip.conf", namedAclConf.join("\n")),
     queues: (await put("queues_monosip.conf", queuesConf.join("\n"))) || firstReload,
     extensions: (await put("extensions_monosip.conf", extensionsConf.join("\n"))) || firstReload,
-    moh: (await put("musiconhold_monosip.conf", mohConf.join("\n"))) || firstReload,
+    moh: (await put("musiconhold_monosip.conf", mohConf.join("\n"))) || firstReload || mohFilesChanged,
   };
 
   await ensureAsteriskCanReadConfig(dir);

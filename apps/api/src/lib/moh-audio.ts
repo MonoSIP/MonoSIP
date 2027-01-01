@@ -4,11 +4,25 @@ import os from "node:os";
 import path from "node:path";
 import { convertWavToAsterisk8k, isLikelyWav } from "./tts.js";
 import { config } from "../config.js";
+import { mohDirName } from "./moh-class.js";
 
 /** Shared MOH root (API + Asterisk via asterisk_config volume). */
 export function mohClassDir(className: string): string {
-  const safe = className.replace(/[^\w.-]/g, "_") || "default";
-  return path.join(config.asterisk.configDir, "moh", safe);
+  return path.join(config.asterisk.configDir, "moh", mohDirName(className));
+}
+
+/** A refusal whose message is written for the person uploading: safe to send as it is. */
+export class AudioFormatError extends Error {}
+
+/**
+ * What an upload route tells the client when audio could not be stored. A
+ * converter failure carries ffmpeg's output and the server's file paths, and
+ * any other failure its own internals: those go to the log, never the reply.
+ */
+export function audioErrorForClient(e: unknown): string {
+  if (e instanceof AudioFormatError) return e.message;
+  console.warn("[audio] upload not stored:", e);
+  return "This file is not usable audio";
 }
 
 function ffmpegAvailable(): Promise<boolean> {
@@ -42,7 +56,7 @@ function runFfmpeg(args: string[]): Promise<void> {
 export async function promptAudioToWav(buf: Buffer, ext: string): Promise<Buffer> {
   if (isLikelyWav(buf)) return convertWavToAsterisk8k(buf);
   if (!(await ffmpegAvailable())) {
-    throw new Error("This audio format needs ffmpeg in the API image. Upload a WAV file instead.");
+    throw new AudioFormatError("This audio format needs ffmpeg in the API image. Upload a WAV file instead.");
   }
   const dir = await mkdtemp(path.join(os.tmpdir(), "monosip-prompt-"));
   const input = path.join(dir, `in.${ext.replace(/[^\w]/g, "") || "bin"}`);
@@ -121,7 +135,7 @@ export async function writeMohAudioFile(
     };
   }
 
-  throw new Error(
+  throw new AudioFormatError(
     "Unsupported audio format without ffmpeg. Upload WAV, or install ffmpeg in the API image (MP3/OGG/M4A).",
   );
 }

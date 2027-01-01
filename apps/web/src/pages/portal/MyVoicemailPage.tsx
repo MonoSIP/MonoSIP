@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { Pause, Play, Trash2, Voicemail } from "lucide-react";
 import { api } from "../../lib/api";
 import { IconBtn, PageHeader, usePendingAction } from "../../components/ui";
+import { LoadError } from "../../components/feedback";
 import { fmtDateTime } from "../../lib/datetime";
 
 type VoicemailRow = {
@@ -62,7 +63,10 @@ export function MyVoicemailPage() {
           ) : null
         }
       />
-      {list.isFetched && rows.length === 0 ? (
+      {list.isError ? (
+        // A failed request is not an empty mailbox: say so and offer another try.
+        <LoadError onRetry={() => void list.refetch()} />
+      ) : list.isFetched && rows.length === 0 ? (
         <div className="vm-empty" role="status">
           <span className="vm-empty-mark" aria-hidden="true">
             <Voicemail size={22} strokeWidth={2.25} />

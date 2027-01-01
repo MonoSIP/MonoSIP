@@ -366,7 +366,9 @@ export const queueEvents = pgTable("queue_events", {
   callId: varchar("call_id", { length: 64 }),
   data: jsonb("data").notNull().default({}),
   at: timestamp("at", { withTimezone: true }).notNull().defaultNow(),
-});
+},
+  (t) => [index("queue_events_at_idx").on(t.at)],
+);
 
 export const recordings = pgTable(
   "recordings",
@@ -380,7 +382,7 @@ export const recordings = pgTable(
     archived: boolean("archived").notNull().default(false),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
-  (t) => [index("recordings_call_id_idx").on(t.callId)],
+  (t) => [index("recordings_call_id_idx").on(t.callId), index("recordings_created_idx").on(t.createdAt)],
 );
 
 export const recordingAccessLog = pgTable("recording_access_log", {
@@ -403,7 +405,9 @@ export const missedCalls = pgTable("missed_calls", {
   callbackCallId: varchar("callback_call_id", { length: 64 }),
   // Menu badge counts pending rows until the extension opens Missed.
   seen: boolean("seen").notNull().default(false),
-});
+},
+  (t) => [index("missed_calls_at_idx").on(t.at)],
+);
 
 export const voicemails = pgTable("voicemails", {
   id: uuid("id").defaultRandom().primaryKey(),
@@ -414,7 +418,9 @@ export const voicemails = pgTable("voicemails", {
   at: timestamp("at", { withTimezone: true }).defaultNow().notNull(),
   filePath: text("file_path").notNull(),
   read: boolean("read").notNull().default(false),
-});
+},
+  (t) => [index("voicemails_extension_at_idx").on(t.extensionId, t.at)],
+);
 
 export const spendLimits = pgTable("spend_limits", {
   id: uuid("id").defaultRandom().primaryKey(),
@@ -491,7 +497,9 @@ export const auditLog = pgTable("audit_log", {
   after: jsonb("after"),
   ip: varchar("ip", { length: 64 }),
   at: timestamp("at", { withTimezone: true }).defaultNow().notNull(),
-});
+},
+  (t) => [index("audit_log_at_idx").on(t.at)],
+);
 
 export const settings = pgTable("settings", {
   id: integer("id").primaryKey().default(1),

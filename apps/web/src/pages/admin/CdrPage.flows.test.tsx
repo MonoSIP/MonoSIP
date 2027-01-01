@@ -126,6 +126,19 @@ describe("CdrPage list", () => {
     ).toBeInTheDocument();
     expect(screen.queryByRole("navigation")).toBeNull();
   });
+
+  it("says the list could not be loaded instead of claiming there are no calls, and retries", async () => {
+    const answer = apiGet.getMockImplementation()!;
+    apiGet.mockRejectedValue(new Error("down"));
+    renderPage(<CdrPage />);
+    const alert = await screen.findByRole("alert");
+    expect(screen.queryByText(/No call records yet/)).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
+    apiGet.mockImplementation(answer);
+    await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("05551234567")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 });
 
 describe("CdrPage filters", () => {
@@ -161,6 +174,35 @@ describe("CdrPage filters", () => {
     // Back to "All dispositions" drops the parameter again.
     await chooseOption(screen.getByRole("combobox", { name: "cdr.disposition" }), "All dispositions");
     await waitFor(() => expect(lastGet(apiGet, "/api/v1/admin/cdr?")).not.toContain("disposition"));
+  });
+
+  it("says no call matches when a filter is set and nothing comes back", async () => {
+    // Regression: a filtered empty list still said "No call records yet. Dial 900…".
+    pages.default = { items: [], total: 0 };
+    renderPage(<CdrPage />);
+    await screen.findByText(/No call records yet/);
+    await userEvent.type(screen.getByLabelText("cdr.caller"), "9");
+    expect(await screen.findByText("No call matches the filter.")).toBeInTheDocument();
+    expect(screen.queryByText(/No call records yet/)).toBeNull();
+  });
+
+  it("refuses a From date after the To date: a message, no request, no refetch on submit", async () => {
+    renderPage(<CdrPage />);
+    await screen.findByText("05551234567");
+    const [fromInput, toInput] = Array.from(
+      document.querySelectorAll('input[type="datetime-local"]'),
+    ) as HTMLInputElement[];
+    fireEvent.change(toInput!, { target: { value: "2026-01-01T09:00" } });
+    await waitFor(() => expect(lastGet(apiGet, "/api/v1/admin/cdr?")).toContain("to="));
+    const before = apiGet.mock.calls.length;
+    fireEvent.change(fromInput!, { target: { value: "2026-01-02T09:00" } });
+    expect(await screen.findByRole("alert")).toHaveTextContent("The From date must be before the To date.");
+    await userEvent.click(screen.getByRole("button", { name: "Filter" }));
+    expect(apiGet.mock.calls.length).toBe(before);
+
+    fireEvent.change(fromInput!, { target: { value: "2025-12-31T09:00" } });
+    await waitFor(() => expect(lastGet(apiGet, "/api/v1/admin/cdr?")).toContain("from="));
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("refetches the current query when the filter form is submitted", async () => {
@@ -298,13 +340,20 @@ describe("CdrPage call detail", () => {
     expect(row).toHaveAttribute("aria-expanded", "false");
   });
 
-  it("falls back to the no-events message when the timeline request fails", async () => {
+  it("says the timeline could not be loaded instead of claiming the call had no events, and retries", async () => {
+    let down = true;
     apiGet.mockImplementation(async (path: string) => {
       if (path.startsWith("/api/v1/admin/cdr?")) return { items: [bare], total: 1, page: 1, pageSize: 25 };
-      throw new Error("boom");
+      if (down) throw new Error("boom");
+      // An answer without an event list reads as "no events", it does not break the row.
+      return { cdr: {} };
     });
     renderPage(<CdrPage />);
     await userEvent.click(await screen.findByText("weird"));
+    const alert = await screen.findByRole("alert");
+    expect(screen.queryByText("No IVR/flow events for this call.")).toBeNull();
+    down = false;
+    await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
     expect(await screen.findByText("No IVR/flow events for this call.")).toBeInTheDocument();
   });
 

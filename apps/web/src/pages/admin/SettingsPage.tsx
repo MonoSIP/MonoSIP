@@ -19,6 +19,7 @@ import { api } from "../../lib/api";
 import { Button, Checkbox, PageHeader, SectionCard, SelectField, TextAreaField, TextField, usePendingAction } from "../../components/ui";
 import { SPEECH_VOICES } from "./flow/nodeMeta";
 import { tr } from "../../i18n";
+import { LoadError } from "../../components/feedback";
 import { Link } from "react-router-dom";
 import { fmtDateTime } from "../../lib/datetime";
 
@@ -419,6 +420,20 @@ export function SettingsPage() {
     a.href = URL.createObjectURL(blob);
     a.download = `monosip-backup-${Date.now()}.json`;
     a.click();
+  }
+
+  /**
+   * Saves the rule set as a file. Opening the URL in a new tab showed the rules
+   * as a page of text on browsers that ignore the attachment header there.
+   */
+  async function downloadFirewall(format: "nftables" | "ufw", fileName: string) {
+    const res = await fetch(`/api/v1/admin/security/firewall-export?format=${format}`, { credentials: "include" });
+    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(await res.blob());
+    a.download = fileName;
+    a.click();
+    URL.revokeObjectURL(a.href);
   }
 
   async function restoreBackup(file: File) {
@@ -859,17 +874,23 @@ export function SettingsPage() {
           </Button>
           <Button
             type="button"
-            onClick={() => {
-              window.open("/api/v1/admin/security/firewall-export?format=nftables", "_blank");
-            }}
+            pending={actions.isPending("fw-nftables")}
+            onClick={() =>
+              void actions.run("fw-nftables", () =>
+                downloadFirewall("nftables", "monosip-nftables.conf").catch((e) => toast.error((e as Error).message)),
+              )
+            }
           >
             {tr("Download nftables")}
           </Button>
           <Button
             type="button"
-            onClick={() => {
-              window.open("/api/v1/admin/security/firewall-export?format=ufw", "_blank");
-            }}
+            pending={actions.isPending("fw-ufw")}
+            onClick={() =>
+              void actions.run("fw-ufw", () =>
+                downloadFirewall("ufw", "monosip-ufw.sh").catch((e) => toast.error((e as Error).message)),
+              )
+            }
           >
             {tr("Download ufw script")}
           </Button>
@@ -911,6 +932,9 @@ export function SettingsPage() {
             {tr("Ban IP")}
           </Button>
         </div>
+        {bans.isError ? (
+          <LoadError onRetry={() => void bans.refetch()} />
+        ) : (
         <table className="w-full text-left text-sm">
           <thead>
             <tr className="text-[var(--text-muted)]">
@@ -926,7 +950,7 @@ export function SettingsPage() {
                 <td className="py-1 font-mono text-xs">{b.ip}</td>
                 <td>{b.source}</td>
                 <td className="text-xs">
-                  {b.expiresAt ? fmtDateTime(b.expiresAt) : "permanent"}
+                  {b.expiresAt ? fmtDateTime(b.expiresAt) : tr("permanent")}
                 </td>
                 <td>
                   <Button
@@ -964,33 +988,34 @@ export function SettingsPage() {
             )}
           </tbody>
         </table>
+        )}
       </SectionCard>
 
       <SectionCard title={tr("SMTP / daily reports")} icon={Mail} tone="blue" className="space-y-3">
         {!smtpHost || !smtpTo ? (
           <p className="rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-            {tr("SMTP incomplete — daily/monthly reports stay log-only until host and smtpTo are set.")}
+            {tr("SMTP incomplete: daily and monthly reports are only written to the log until the SMTP server and the report recipient are set.")}
           </p>
         ) : (
           <p className="text-xs text-[var(--text-muted)]">{tr("Reports will be emailed when the nightly job runs.")}</p>
         )}
         <div className="grid gap-3 sm:grid-cols-2">
-          <TextField label={tr("smtpHost")} value={smtpHost} onChange={(e) => setSmtpHost(e.target.value)} />
+          <TextField label={tr("SMTP server")} value={smtpHost} onChange={(e) => setSmtpHost(e.target.value)} />
           <TextField
-            label={tr("smtpPort")}
+            label={tr("Port")}
             type="number"
             value={smtpPort}
             onChange={(e) => setSmtpPort(Number(e.target.value))}
           />
-          <TextField label={tr("smtpUser")} value={smtpUser} onChange={(e) => setSmtpUser(e.target.value)} />
+          <TextField label={tr("User name")} value={smtpUser} onChange={(e) => setSmtpUser(e.target.value)} />
           <TextField
-            label={tr("smtpPassword")}
+            label={tr("Password")}
             type="password"
             value={smtpPassword}
             onChange={(e) => setSmtpPassword(e.target.value)}
           />
-          <TextField label={tr("smtpTo")} value={smtpTo} onChange={(e) => setSmtpTo(e.target.value)} />
-          <TextField label={tr("emailFrom")} value={emailFrom} onChange={(e) => setEmailFrom(e.target.value)} />
+          <TextField label={tr("Report recipient")} value={smtpTo} onChange={(e) => setSmtpTo(e.target.value)} />
+          <TextField label={tr("Sender address")} value={emailFrom} onChange={(e) => setEmailFrom(e.target.value)} />
         </div>
         <Button
           variant="solid"
@@ -1233,6 +1258,9 @@ export function SettingsPage() {
       </div>
 
       <SectionCard title={tr("Audit log")} icon={ScrollText} tone="cyan" flush>
+        {audit.isError ? (
+          <LoadError onRetry={() => void audit.refetch()} />
+        ) : (
         <table className="table">
           <thead>
             <tr>
@@ -1259,6 +1287,7 @@ export function SettingsPage() {
             )}
           </tbody>
         </table>
+        )}
       </SectionCard>
     </div>
   );

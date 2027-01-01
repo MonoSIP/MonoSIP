@@ -5,7 +5,8 @@ import { Link } from "react-router-dom";
 import { toast } from "sonner";
 import { Ban, Pencil, Plus, Route, Signpost, Trash2 } from "lucide-react";
 import { api } from "../../lib/api";
-import { DestPicker } from "../../components/DestPicker";
+import { DestPicker, destNeedsTarget, destTypeLabel } from "../../components/DestPicker";
+import { LoadError, useConfirmDelete } from "../../components/feedback";
 import { Button, Checkbox, IconBtn, Modal, PageHeader, SectionCard, SelectField, TextField, usePendingAction } from "../../components/ui";
 import { tr } from "../../i18n";
 
@@ -29,12 +30,38 @@ type Outbound = {
   prepend?: string;
 };
 
+/** Call classes an outbound route can require, with the names the extension form uses for them. */
+const PERMISSIONS = [
+  { value: "localFixed", label: "Local landline" },
+  { value: "mobile", label: "Mobile" },
+  { value: "short444", label: "Short numbers (444)" },
+  { value: "international", label: "International" },
+] as const;
+
+function permissionLabel(value: string): string {
+  const known = PERMISSIONS.find((p) => p.value === value);
+  return known ? tr(known.label) : value;
+}
+
+type Target = { id: string; name: string; number?: string };
+
+/** Which list holds the targets of each destination type. */
+const TARGET_LISTS: Record<string, string> = {
+  extension: "extensions",
+  voicemail: "extensions",
+  queue: "queues",
+  ring_group: "ring-groups",
+  flow: "flows",
+  schedule: "schedules",
+};
+
 const OB_KEPT_DEFAULT = { stripPrefix: 0, prepend: "", fallbackTrunks: [] as string[] };
 
 export function RoutesPage() {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const actions = usePendingAction();
+  const { confirmDelete, dialog: deleteDialog } = useConfirmDelete();
   const [editInboundId, setEditInboundId] = useState<string | null>(null);
   const [inboundOpen, setInboundOpen] = useState(false);
   const [did, setDid] = useState("default");
@@ -68,6 +95,46 @@ export function RoutesPage() {
     queryFn: () =>
       api.get<Array<{ id: string; name: string }>>("/api/v1/admin/trunks"),
   });
+  // The table names each route's target, so it loads the lists the routes point into.
+  const usedLists = new Set((inbound.data ?? []).map((r) => TARGET_LISTS[r.destType]));
+  const targetQuery = (list: string) => ({
+    queryKey: [list],
+    queryFn: () => api.get<Target[]>(`/api/v1/admin/${list}`),
+    enabled: usedLists.has(list),
+  });
+  const targets: Record<string, Target[] | undefined> = {
+    extensions: useQuery(targetQuery("extensions")).data,
+    queues: useQuery(targetQuery("queues")).data,
+    "ring-groups": useQuery(targetQuery("ring-groups")).data,
+    flows: useQuery(targetQuery("flows")).data,
+    schedules: useQuery(targetQuery("schedules")).data,
+  };
+
+  /** "Queue: 800 — Support" instead of the stored `queue:<id>`. */
+  function destinationText(r: Inbound): string {
+    const type = destTypeLabel(r.destType);
+    if (!destNeedsTarget(r.destType)) return type;
+    if (!r.destId) return `${type}: —`;
+    // A target is stored as the object's row id or as its number.
+    const hit = targets[TARGET_LISTS[r.destType] ?? ""]?.find((x) => x.id === r.destId || x.number === r.destId);
+    if (!hit) return `${type}: ${r.destId}`;
+    return `${type}: ${hit.number ? `${hit.number} — ${hit.name}` : hit.name}`;
+  }
+
+  /** Runs a confirmed delete: says what happened, and reloads the list either way. */
+  function remove(key: string, path: string, done: string, queryKey: string) {
+    return actions.run(key, async () => {
+      try {
+        await api.delete(path);
+        toast.success(done);
+      } catch (e) {
+        toast.error((e as Error).message);
+      }
+      // Also after a refusal: the row may already be gone on the server.
+      void qc.invalidateQueries({ queryKey: [queryKey] });
+    });
+  }
+
   function resetInbound() {
     setEditInboundId(null);
     setDid("default");
@@ -153,8 +220,7 @@ export function RoutesPage() {
         pattern: obPattern,
         stripPrefix: obKept.stripPrefix,
         prepend: obKept.prepend,
-        // No trunk picked → [] so the API rejects it instead of storing "".
-        trunkIds: obTrunk ? [obTrunk, ...obKept.fallbackTrunks.filter((id) => id !== obTrunk)] : [],
+        trunkIds: [obTrunk, ...obKept.fallbackTrunks.filter((id) => id !== obTrunk)],
         requiredPermission: obPerm,
         enabled: obEnabled,
       };
@@ -185,6 +251,9 @@ export function RoutesPage() {
           </Button>
         }
       >
+        {inbound.isError ? (
+          <LoadError onRetry={() => void inbound.refetch()} />
+        ) : (
         <table className="table">
           <thead>
             <tr>
@@ -200,9 +269,7 @@ export function RoutesPage() {
               <tr key={r.id}>
                 <td className="font-mono">{r.did}</td>
                 <td className="font-mono text-xs">{r.callerPattern ?? "*"}</td>
-                <td>
-                  {r.destType}:{r.destId ?? "—"}
-                </td>
+                <td>{destinationText(r)}</td>
                 <td>{r.priority}</td>
                 <td className="col-actions">
                   <div className="btn-icon-row">
@@ -213,14 +280,14 @@ export function RoutesPage() {
                       danger
                       pending={actions.isPending(`in:${r.id}`)}
                       onClick={() =>
-                        void actions.run(`in:${r.id}`, async () => {
-                          try {
-                            await api.delete(`/api/v1/admin/routes/inbound/${r.id}`);
-                            void qc.invalidateQueries({ queryKey: ["inbound"] });
-                          } catch (e) {
-                            toast.error(String(e));
-                          }
-                        })
+                        confirmDelete(tr("inbound route {{v0}}", { v0: r.did }), () =>
+                          remove(
+                            `in:${r.id}`,
+                            `/api/v1/admin/routes/inbound/${r.id}`,
+                            tr("Inbound route deleted"),
+                            "inbound",
+                          ),
+                        )
                       }
                     />
                   </div>
@@ -229,6 +296,7 @@ export function RoutesPage() {
             ))}
           </tbody>
         </table>
+        )}
       </SectionCard>
       <Modal
         open={inboundOpen}
@@ -243,6 +311,11 @@ export function RoutesPage() {
           onSubmit={(e) => {
             e.preventDefault();
             if (saveInbound.isPending) return;
+            // Without a target the route would answer the DID and lead nowhere.
+            if (destNeedsTarget(destType) && !destId) {
+              toast.error(tr("Target: choose where the calls go"));
+              return;
+            }
             saveInbound.mutate();
           }}
         >
@@ -291,6 +364,9 @@ export function RoutesPage() {
           </Button>
         }
       >
+        {outbound.isError ? (
+          <LoadError onRetry={() => void outbound.refetch()} />
+        ) : (
         <table className="table">
           <thead>
             <tr>
@@ -313,7 +389,7 @@ export function RoutesPage() {
                 <tr key={r.id}>
                   <td>{r.name}</td>
                   <td className="font-mono">{r.pattern}</td>
-                  <td className="text-xs">{r.requiredPermission}</td>
+                  <td className="text-xs">{permissionLabel(r.requiredPermission)}</td>
                   <td>{r.enabled ? t("common.yes") : t("common.no")}</td>
                   <td className="col-actions">
                     <div className="btn-icon-row">
@@ -324,14 +400,14 @@ export function RoutesPage() {
                         danger
                         pending={actions.isPending(`out:${r.id}`)}
                         onClick={() =>
-                          void actions.run(`out:${r.id}`, async () => {
-                            try {
-                              await api.delete(`/api/v1/admin/routes/outbound/${r.id}`);
-                              void qc.invalidateQueries({ queryKey: ["outbound"] });
-                            } catch (e) {
-                              toast.error(String(e));
-                            }
-                          })
+                          confirmDelete(tr("outbound route {{v0}}", { v0: r.name }), () =>
+                            remove(
+                              `out:${r.id}`,
+                              `/api/v1/admin/routes/outbound/${r.id}`,
+                              tr("Outbound route deleted"),
+                              "outbound",
+                            ),
+                          )
                         }
                       />
                     </div>
@@ -341,6 +417,7 @@ export function RoutesPage() {
             )}
           </tbody>
         </table>
+        )}
       </SectionCard>
       <Modal
         open={outboundOpen}
@@ -355,6 +432,11 @@ export function RoutesPage() {
           onSubmit={(e) => {
             e.preventDefault();
             if (saveOutbound.isPending) return;
+            // A route without a trunk cannot place a call; say so instead of a bare server refusal.
+            if (!obTrunk) {
+              toast.error(tr("Trunk: choose the trunk this route dials through"));
+              return;
+            }
             saveOutbound.mutate();
           }}
         >
@@ -380,12 +462,7 @@ export function RoutesPage() {
             label={tr("Permission")}
             value={obPerm}
             onValueChange={setObPerm}
-            options={[
-              { value: "localFixed", label: tr("Local landline") },
-              { value: "mobile", label: "mobile" },
-              { value: "short444", label: "short444" },
-              { value: "international", label: "international" },
-            ]}
+            options={PERMISSIONS.map((p) => ({ value: p.value, label: tr(p.label) }))}
           />
           <Checkbox checked={obEnabled} onCheckedChange={setObEnabled} label={t("common.enabled")} />
           <div className="flex gap-2 pb-[0.85rem]">
@@ -410,6 +487,7 @@ export function RoutesPage() {
         </Link>
 </Button>
       </SectionCard>
+      {deleteDialog}
     </div>
   );
 }

@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { Ban, Plus, Trash2 } from "lucide-react";
 import { api } from "../../lib/api";
+import { LoadError, useConfirmDelete } from "../../components/feedback";
 import { Button, IconBtn, Modal, PageHeader, SectionCard, SelectField, TextField, usePendingAction } from "../../components/ui";
 
 type BlacklistRow = {
@@ -11,6 +12,20 @@ type BlacklistRow = {
   pattern: string;
   direction: string;
   note: string | null;
+};
+
+/**
+ * A number as people write it, or a glob with * and ?. Letters and other text
+ * can never match a dialled number, so such a row would only look like a block.
+ */
+export function isBlockPattern(value: string): boolean {
+  return /^[0-9+*?#() .\/-]+$/.test(value) && /[0-9*?]/.test(value);
+}
+
+const DIRECTION_KEYS: Record<string, string> = {
+  both: "blacklist.dirBoth",
+  inbound: "blacklist.dirInbound",
+  outbound: "blacklist.dirOutbound",
 };
 
 export function BlacklistPage() {
@@ -21,6 +36,8 @@ export function BlacklistPage() {
   const [direction, setDirection] = useState<"inbound" | "outbound" | "both">("both");
   const [note, setNote] = useState("");
   const [formOpen, setFormOpen] = useState(false);
+  const { confirmDelete, dialog: deleteDialog } = useConfirmDelete();
+  const patternInvalid = pattern.trim() !== "" && !isBlockPattern(pattern.trim());
 
   const list = useQuery({
     queryKey: ["blacklist"],
@@ -39,7 +56,7 @@ export function BlacklistPage() {
       setNote("");
       setDirection("both");
       setFormOpen(false);
-      toast.success(t("common.save"));
+      toast.success(t("blacklist.added", { defaultValue: "Number blocked" }));
       void qc.invalidateQueries({ queryKey: ["blacklist"] });
     },
     onError: (e: Error) => toast.error(e.message),
@@ -65,6 +82,9 @@ export function BlacklistPage() {
           </Button>
         }
       >
+        {list.isError ? (
+          <LoadError onRetry={() => void list.refetch()} />
+        ) : (
         <table className="table">
           <thead>
             <tr>
@@ -85,7 +105,7 @@ export function BlacklistPage() {
               list.data?.map((b) => (
                 <tr key={b.id}>
                   <td className="font-mono">{b.pattern}</td>
-                  <td>{b.direction}</td>
+                  <td>{DIRECTION_KEYS[b.direction] ? t(DIRECTION_KEYS[b.direction]) : b.direction}</td>
                   <td className="col-grow">{b.note ?? "—"}</td>
                   <td className="col-actions">
                     <IconBtn
@@ -94,15 +114,20 @@ export function BlacklistPage() {
                       danger
                       pending={actions.isPending(b.id)}
                       onClick={() =>
-                        void actions.run(b.id, async () => {
-                          try {
-                            await api.delete(`/api/v1/admin/blacklist/${b.id}`);
-                            toast.success(t("common.delete"));
-                            void qc.invalidateQueries({ queryKey: ["blacklist"] });
-                          } catch (e) {
-                            toast.error(String(e));
-                          }
-                        })
+                        confirmDelete(
+                          t("blacklist.deleteWhat", { defaultValue: "block {{pattern}}", pattern: b.pattern }),
+                          () =>
+                            actions.run(b.id, async () => {
+                              try {
+                                await api.delete(`/api/v1/admin/blacklist/${b.id}`);
+                                toast.success(t("blacklist.deleted", { defaultValue: "Block removed" }));
+                              } catch (e) {
+                                toast.error((e as Error).message);
+                              }
+                              // Also after a failure: the row may already be gone on the server.
+                              void qc.invalidateQueries({ queryKey: ["blacklist"] });
+                            }),
+                        )
                       }
                     />
                   </td>
@@ -111,6 +136,7 @@ export function BlacklistPage() {
             )}
           </tbody>
         </table>
+        )}
       </SectionCard>
 
       <Modal
@@ -125,6 +151,10 @@ export function BlacklistPage() {
             e.preventDefault();
             if (add.isPending) return;
             if (!pattern.trim()) return;
+            if (patternInvalid) {
+              toast.error(t("blacklist.patternInvalid", { defaultValue: "Pattern: use digits, +, * and ? only" }));
+              return;
+            }
             add.mutate();
           }}
         >
@@ -134,6 +164,12 @@ export function BlacklistPage() {
             value={pattern}
             onChange={(e) => setPattern(e.target.value)}
             placeholder="*123*  ·  90532*  ·  05321112233"
+            hint={
+              patternInvalid
+                ? t("blacklist.patternInvalid", { defaultValue: "Pattern: use digits, +, * and ? only" })
+                : undefined
+            }
+            aria-invalid={patternInvalid || undefined}
             required
           />
           <SelectField
@@ -158,6 +194,7 @@ export function BlacklistPage() {
           </Button>
         </form>
       </Modal>
+      {deleteDialog}
     </div>
   );
 }

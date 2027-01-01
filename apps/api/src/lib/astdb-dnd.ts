@@ -33,27 +33,47 @@ export async function syncDndAstDb(extensionNumber: string, dnd: boolean): Promi
   }
 }
 
+/** Extension numbers that currently have a DND key, or null when the CLI is unavailable. */
+async function currentDndKeys(): Promise<Set<string> | null> {
+  try {
+    const { stdout } = await execFileAsync("asterisk", ["-rx", "database show DND"], {
+      timeout: 5000,
+    });
+    const keys = new Set<string>();
+    // One "/DND/<number>   : 1" line per key, then an "N results found." footer.
+    for (const line of String(stdout).split("\n")) {
+      const m = /^\/DND\/(\S+)\s*:/.exec(line.trim());
+      if (m) keys.add(m[1]);
+    }
+    return keys;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Seed AstDB DND keys from Postgres after config write / reload.
- * Prefer `database deltree DND` then Put enabled keys — avoids per-extension
- * DBDel WARNING spam when most extensions are not on DND.
+ * Bring AstDB DND keys in line with Postgres after config write / reload.
+ *
+ * Only the difference is written: a key that should stay is never removed.
+ * Wiping the family and re-adding every key left DND off for the seconds the
+ * re-add took, and a call arriving then rang a do-not-disturb extension.
  */
 export async function seedDndFromDb(
   rows: Array<{ number: string; dnd: boolean }>,
 ): Promise<void> {
-  let cleared = false;
-  try {
-    await execFileAsync("asterisk", ["-rx", "database deltree DND"], { timeout: 5000 });
-    cleared = true;
-  } catch {
-    /* remote Asterisk / no CLI — Put enabled keys only below */
+  const present = await currentDndKeys();
+  if (!present) {
+    // Remote Asterisk / no CLI: the current keys are unknown, so set each one.
+    for (const r of rows) await syncDndAstDb(r.number, r.dnd);
+    return;
   }
 
-  for (const r of rows) {
-    if (r.dnd) await syncDndAstDb(r.number, true);
-    else if (!cleared) {
-      // No deltree: only Del when we cannot wipe the tree (may warn if absent).
-      await syncDndAstDb(r.number, false);
-    }
+  const wanted = new Set(rows.filter((r) => r.dnd).map((r) => r.number));
+  for (const number of wanted) {
+    if (!present.has(number)) await syncDndAstDb(number, true);
+  }
+  // Stale: DND switched off, or the extension no longer exists.
+  for (const number of present) {
+    if (!wanted.has(number)) await syncDndAstDb(number, false);
   }
 }

@@ -147,11 +147,11 @@ import {
   extensionForwarding,
 } from "../db/schema.js";
 import { config } from "../config.js";
+import { mohSectionName } from "../lib/moh-class.js";
 import {
   dialToken,
   pjsipConfValue,
   reloadAsteriskCli,
-  safeMohClassName,
   sipFromDomain,
   trunkCallerLines,
   trunkCliNameLines,
@@ -273,7 +273,7 @@ beforeEach(() => {
   seed({});
 });
 
-describe("pjsipConfValue / dialToken / safeMohClassName", () => {
+describe("pjsipConfValue / dialToken", () => {
   it("escapes ; (the only conf escape) and keeps quotes and backslashes literal", () => {
     expect(pjsipConfValue("ab;cd")).toBe("ab\\;cd");
     expect(pjsipConfValue('p"w\\x')).toBe('p"w\\x');
@@ -293,12 +293,6 @@ describe("pjsipConfValue / dialToken / safeMohClassName", () => {
     expect(dialToken(null)).toBe("");
   });
 
-  it("rejects hold-music names that break a section header or app argument", () => {
-    expect(safeMohClassName(" lobby ")).toBe("lobby");
-    for (const bad of ["Jazz; lobby", "a]b", "a,b", "a(b)", "a\nb", "", null]) {
-      expect(safeMohClassName(bad as string | null)).toBeNull();
-    }
-  });
 });
 
 describe("trunk identity helpers", () => {
@@ -684,7 +678,7 @@ describe("extension dialplan flows", () => {
     });
     await writeAsteriskConfig();
     const conf = read("extensions_monosip.conf");
-    expect(conf).toContain("exten => 500,1,NoOp(Flow Main\\; IVR)");
+    expect(conf).toContain("; flow 500: Main; IVR\nexten => 500,1,NoOp(Flow 500)");
     expect(conf).toContain("Stasis(monosip-flow,f-1)");
     expect(conf).not.toContain("monosip-flow,f-2");
     expect(conf).not.toContain("monosip-flow,f-3");
@@ -739,7 +733,8 @@ describe("ring groups", () => {
     });
     await writeAsteriskConfig();
     const b = block(read("extensions_monosip.conf"), "exten => 720,1");
-    expect(b).toContain("NoOp(Ring group Sales\\; floor linear)");
+    expect(b).toContain("NoOp(Ring group 720 linear)");
+    expect(read("extensions_monosip.conf")).toContain("; ring group 720: Sales; floor\nexten => 720,1");
     expect(b.indexOf("PJSIP/301&")).toBeLessThan(b.indexOf("PJSIP/303&"));
     expect(b).not.toContain("PJSIP/302");
     expect(b).toContain("Goto(from-internal,*301,1)");
@@ -895,8 +890,10 @@ describe("queues", () => {
     expect(block(qconf, "[611]")).toContain("announce-position=more");
     expect(block(qconf, "[611]")).toContain("musicclass=lobby");
     expect(block(qconf, "[612]")).toContain("announce-holdtime=yes");
-    // Unsafe class name falls back to the default tone everywhere.
-    expect(block(qconf, "[612]")).toContain("musicclass=default");
+    // A name the config would misread is written under a derived section name.
+    const jazz = mohSectionName("Jazz; bar");
+    expect(jazz).toMatch(/^Jazz__bar~[0-9a-f]{16}$/);
+    expect(block(qconf, "[612]")).toContain(`musicclass=${jazz}`);
     expect(block(qconf, "[613]")).toContain("announce-holdtime=no");
     const conf = read("extensions_monosip.conf");
     const p = block(conf, "exten => 611,1");
@@ -904,12 +901,14 @@ describe("queues", () => {
     expect(p).toContain("Playback(qhold/${MYQHOLD})");
     expect(p).toContain("Playback(queue-callback-offer)");
     expect(p).toContain("StartMusicOnHold(lobby)");
-    expect(block(conf, "exten => 612,1")).toContain("StartMusicOnHold(default)");
+    expect(block(conf, "exten => 612,1")).toContain(`StartMusicOnHold(${jazz})`);
     expect(block(conf, "exten => 613,1")).toContain("n(qannhold),NoOp(No hold announce)");
     const moh = read("musiconhold_monosip.conf");
     expect(moh).toContain("[lobby]");
-    expect(moh).not.toContain("Jazz");
-    expect(moh).toContain("[default]");
+    expect(moh).toContain(`[${jazz}]`);
+    expect(moh).not.toContain("Jazz;");
+    // [default] belongs to the base musiconhold.conf
+    expect(moh).not.toContain("[default]");
     expect(read("pjsip_monosip.conf")).toContain("moh_suggest=lobby");
     await vi.waitFor(() =>
       expect(warn.mock.calls.some((c) => String(c[0]).includes("queue TTS pack"))).toBe(true),
@@ -917,7 +916,7 @@ describe("queues", () => {
     warn.mockRestore();
   });
 
-  it("uses the env locale when settings cannot be read and keeps a 'default' class once", async () => {
+  it("uses the env locale when settings cannot be read and leaves the 'default' class to the base config", async () => {
     seed({
       mohClasses: [{ id: "m-d", name: "default" }],
       queues: [queue({ id: "q-x", number: "621" })],
@@ -925,7 +924,7 @@ describe("queues", () => {
     });
     await writeAsteriskConfig();
     const moh = read("musiconhold_monosip.conf");
-    expect(moh.match(/\[default\]/g)).toHaveLength(1);
+    expect(moh).not.toContain("[default]");
   });
 });
 
@@ -948,10 +947,10 @@ describe("trunk inbound, routes and widgets", () => {
     await writeAsteriskConfig();
     const conf = read("extensions_monosip.conf");
     expect(conf).toContain("; inbound default -> flow: caller=0532*");
-    expect(conf).toContain("; inbound 212[evil] -> extension:101\\;x caller=*");
-    expect(conf).toContain("; outbound Mobileexten => 1,1,System(x) pattern=_05XX.");
+    expect(conf).toContain("; inbound 212 [evil] -> extension:101;x caller=*");
+    expect(conf).toContain("; outbound Mobile exten => 1,1,System(x) pattern=_05XX.");
     expect(conf).not.toMatch(/^exten => 1,1,System/m);
-    expect(conf).toContain("; widget pk DID 9001 -> queue:600[x]");
+    expect(conf).toContain("; widget pk DID 9001 -> queue:600 [x]");
     expect(conf).not.toMatch(/^\[evil\]/m);
     expect(conf).not.toMatch(/^\[x\]/m);
   });

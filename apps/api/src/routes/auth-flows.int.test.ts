@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { authenticator } from "otplib";
 import { and, eq, inArray } from "drizzle-orm";
@@ -13,6 +13,12 @@ import { clearLoginFailures } from "../lib/login-guard.js";
 import { db } from "../db/client.js";
 import { admins, auditLog, extensions, ipBans, sessions } from "../db/schema.js";
 import { restoreSettings, setSettings, snapshotSettings } from "../test/jobs-harness.js";
+
+const closeSockets = vi.hoisted(() => vi.fn((_token: string) => 0));
+vi.mock("./ws.js", async (original) => ({
+  ...(await original<typeof import("./ws.js")>()),
+  closeSocketsForSession: closeSockets,
+}));
 
 /**
  * Flow-level contract for routes/auth.ts: lockout, the settings-driven IP
@@ -412,6 +418,8 @@ describe("logout", () => {
       .from(sessions)
       .where(inArray(sessions.token, [current, legacy]));
     expect(left).toEqual([]);
+    // Open live-event sockets of both logins are dropped with them.
+    expect(closeSockets.mock.calls.map((c) => c[0]).sort()).toEqual([current, legacy].sort());
     const list = setCookies(res);
     expect(list.filter((c) => c.startsWith("monosip_session=;"))).toHaveLength(1);
     expect(list.filter((c) => c.startsWith("dsip_session=;"))).toHaveLength(1);

@@ -1,8 +1,9 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
-import { api } from "./lib/api";
+import { api, onSessionLost } from "./lib/api";
 import { useStore } from "./store";
 import { Spinner } from "./components/motion";
+import { tr } from "./i18n";
 
 const CHUNK_RELOAD_WINDOW_MS = 10_000;
 
@@ -57,7 +58,7 @@ const MyRecordingsPage = lazyNamed(() => import("./pages/portal/MyRecordingsPage
 const MyVoicemailPage = lazyNamed(() => import("./pages/portal/MyVoicemailPage"), "MyVoicemailPage");
 const MySettingsPage = lazyNamed(() => import("./pages/portal/MySettingsPage"), "MySettingsPage");
 
-function BootScreen({ label = "Loading MonoSIP…" }: { label?: string }) {
+function BootScreen({ label = tr("Loading MonoSIP…") }: { label?: string }) {
   return (
     <div className="grid h-full place-items-center text-[var(--text-muted)]">
       <div className="flex flex-col items-center gap-3 text-sm">
@@ -90,12 +91,19 @@ export default function App() {
       .finally(() => setBooting(false));
   }, [setActor]);
 
+  // A session that ends under an open page sends the user to the login form
+  // instead of leaving every list silently empty.
+  useEffect(() => {
+    onSessionLost(() => setActor(null));
+    return () => onSessionLost(null);
+  }, [setActor]);
+
   if (booting) {
     return <BootScreen />;
   }
 
   return (
-    <Suspense fallback={<BootScreen label="Loading page…" />}>
+    <Suspense fallback={<BootScreen label={tr("Loading page…")} />}>
       <Routes>
         <Route path="/login" element={<LoginPage />} />
         {actor?.type === "admin" ? (

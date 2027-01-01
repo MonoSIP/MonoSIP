@@ -203,7 +203,7 @@ describe("inbound routes", () => {
   it("creates an inbound route and persists it with its priority", async () => {
     const res = await post("/api/v1/admin/routes/inbound", {
       did: "1000",
-      callerPattern: "0%",
+      callerPattern: "0*",
       priority: 10,
       destType: "extension",
       destId: fx.extensionId,

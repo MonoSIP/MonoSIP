@@ -5,7 +5,7 @@ import { auth, buildApp, cleanupActors, closeDb, seedActors, type Fixtures } fro
 import { db } from "../db/client.js";
 import { auditLog, ipBans, trunks } from "../db/schema.js";
 import { config } from "../config.js";
-import { clearLoginFailures, recordLoginFailure } from "../lib/login-guard.js";
+import { clearLoginFailures, isIpBanned, recordLoginFailure } from "../lib/login-guard.js";
 import { restoreSettings, setSettings, snapshotSettings } from "../test/jobs-harness.js";
 import { isIpOrCidr } from "./security.js";
 
@@ -190,7 +190,89 @@ describe("GET /api/v1/admin/security/bans", () => {
   });
 });
 
+describe("ban guards", () => {
+  const post = (payload: object, remoteAddress?: string) =>
+    app.inject({
+      method: "POST",
+      url: "/api/v1/admin/security/bans",
+      headers: auth(fx.adminToken),
+      payload,
+      remoteAddress,
+    });
+
+  it.each(["0.0.0.0/0", "::/0", "10.0.0.0/0"])("refuses the catch-all range %s", async (ip) => {
+    const res = await post({ ip });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error).toMatch(/every address/i);
+    expect(await banRow(ip)).toBeUndefined();
+  });
+
+  it("refuses a ban of the requesting admin's own address, alone or inside a range", async () => {
+    for (const ip of ["127.0.0.1", "127.0.0.0/8"]) {
+      const res = await post({ ip });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error).toMatch(/your own address \(127\.0\.0\.1\)/);
+      expect(await banRow(ip)).toBeUndefined();
+    }
+  });
+
+  it("the fail2ban webhook refuses a catch-all range too", async () => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/internal/security/ban",
+      headers: internal(),
+      payload: { ip: "0.0.0.0/0" },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error).toMatch(/every address/i);
+    expect(await banRow("0.0.0.0/0")).toBeUndefined();
+  });
+
+  it("a CIDR ban blocks admin requests from inside the range only", async () => {
+    banIps.add("203.0.113.128/25");
+    expect((await post({ ip: "203.0.113.128/25" })).statusCode).toBe(200);
+    const from = (remoteAddress: string) =>
+      app.inject({
+        method: "GET",
+        url: "/api/v1/admin/security/status",
+        headers: auth(fx.adminToken),
+        remoteAddress,
+      });
+    const inside = await from("203.0.113.200");
+    expect(inside.statusCode).toBe(403);
+    expect(inside.json()).toMatchObject({ error: "IP temporarily banned" });
+    expect((await from("203.0.113.5")).statusCode).toBe(200);
+  });
+});
+
 describe("DELETE /api/v1/admin/security/bans/:id", () => {
+  it("lifts the in-memory login lockout of the address with the ban", async () => {
+    for (let i = 0; i < 8; i++) recordLoginFailure(MEMORY_IP);
+    expect(isIpBanned(MEMORY_IP)).toBe(true);
+    banIps.add(MEMORY_IP);
+    const [ban] = await db.insert(ipBans).values({ ip: MEMORY_IP, source: "login", active: true }).returning();
+    const res = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/admin/security/bans/${ban.id}`,
+      headers: auth(fx.adminToken),
+    });
+    expect(res.statusCode).toBe(200);
+    expect(isIpBanned(MEMORY_IP)).toBe(false);
+  });
+
+  it("lifting a range ban lifts the lockouts inside it", async () => {
+    for (let i = 0; i < 8; i++) recordLoginFailure(MEMORY_IP);
+    banIps.add("192.0.2.0/24");
+    const [ban] = await db.insert(ipBans).values({ ip: "192.0.2.0/24", source: "manual", active: true }).returning();
+    const res = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/admin/security/bans/${ban.id}`,
+      headers: auth(fx.adminToken),
+    });
+    expect(res.statusCode).toBe(200);
+    expect(isIpBanned(MEMORY_IP)).toBe(false);
+  });
+
   it("deactivates the ban and audits it", async () => {
     banIps.add("198.51.100.44");
     const created = await app.inject({

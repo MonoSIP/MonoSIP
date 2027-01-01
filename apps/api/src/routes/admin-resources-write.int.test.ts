@@ -429,11 +429,23 @@ describe("flows", () => {
     expect(bad.statusCode).toBe(400);
   });
 
-  it("validate reports a clean start-only graph as ok", async () => {
+  it("validate reports a start-only graph as leading nowhere and a finished one as ok", async () => {
     const res = await post("/api/v1/admin/flows", { name: "Valid" });
     const id = (res.json() as { id: string }).id;
     created.flowIds.push(id);
 
+    const fresh = await post(`/api/v1/admin/flows/${id}/validate`, {});
+    expect(fresh.statusCode).toBe(200);
+    expect(fresh.json()).toEqual({ ok: false, errors: ["The flow does nothing: connect Start to a step"] });
+
+    await put(`/api/v1/admin/flows/${id}/draft`, {
+      nodes: [
+        { id: "start", type: "start", position: { x: 0, y: 0 }, data: {} },
+        { id: "end", type: "hangup", position: { x: 0, y: 100 }, data: {} },
+      ],
+      edges: [{ id: "e1", source: "start", target: "end" }],
+      variables: ["caller"],
+    });
     const v = await post(`/api/v1/admin/flows/${id}/validate`, {});
     expect(v.statusCode).toBe(200);
     expect(v.json()).toMatchObject({ ok: true });
@@ -461,8 +473,11 @@ describe("flows", () => {
 
     // Repair the graph, then publish.
     await put(`/api/v1/admin/flows/${id}/draft`, {
-      nodes: [{ id: "start", type: "start", position: { x: 0, y: 0 }, data: {} }],
-      edges: [],
+      nodes: [
+        { id: "start", type: "start", position: { x: 0, y: 0 }, data: {} },
+        { id: "end", type: "hangup", position: { x: 0, y: 100 }, data: {} },
+      ],
+      edges: [{ id: "e1", source: "start", target: "end" }],
       variables: ["caller"],
     });
     const good = await post(`/api/v1/admin/flows/${id}/publish`, {});

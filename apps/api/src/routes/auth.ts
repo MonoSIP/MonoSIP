@@ -17,6 +17,7 @@ import { admins, sessions } from "../db/schema.js";
 import { generateTotpSecret, totpQrDataUrl, totpUri, verifyTotp } from "../lib/totp.js";
 import { writeAudit } from "../lib/audit.js";
 import { clientIsHttps } from "../lib/public-identity.js";
+import { closeSocketsForSession } from "./ws.js";
 
 function sessionCookie(req: {
   protocol: string;
@@ -257,10 +258,14 @@ export async function authRoutes(app: FastifyInstance) {
 
   app.post("/api/v1/auth/logout", async (req, reply) => {
     const token = getSessionToken(req);
-    if (token) await destroySession(token);
     // A session cookie from before the rename must end too
     const legacy = req.cookies?.[LEGACY_COOKIE];
-    if (legacy && legacy !== token) await destroySession(legacy);
+    for (const ended of new Set([token, legacy])) {
+      if (!ended) continue;
+      await destroySession(ended);
+      // Live-event sockets of this login stop now, not at their next re-check.
+      closeSocketsForSession(ended);
+    }
     // Clear with the same Secure flag the login set for this scheme. A reply
     // carries one Set-Cookie per name (a second clearCookie replaces the first),
     // and a browser ignores a Secure Set-Cookie on plain HTTP, so always sending

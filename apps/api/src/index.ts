@@ -69,12 +69,6 @@ export async function main() {
   app.setErrorHandler((err, _req, reply) => sendApiError(err, reply, (e) => app.log.error(e)));
 
   app.addHook("onRequest", async (req, reply) => {
-    const { adoptPublicIdentityFromHost } = await import("./lib/public-identity.js");
-    // First value when the header arrives as an array (Node joins repeats with ", ",
-    // which adoptPublicIdentityFromHost splits itself).
-    const forwarded = [req.headers["x-forwarded-host"]].flat()[0];
-    adoptPublicIdentityFromHost(forwarded || req.hostname);
-
     const { enforceAdminIpAccess } = await import("./lib/admin-ip-guard.js");
     const ok = await enforceAdminIpAccess(req, reply);
     if (!ok) return;

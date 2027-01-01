@@ -8,6 +8,7 @@ import { toast } from "sonner";
 import { api } from "../../lib/api";
 import { Button, IconBtn, IconLink, Modal, PageHeader, Pagination, SectionCard, TextField } from "../../components/ui";
 import { tr } from "../../i18n";
+import { LoadError } from "../../components/feedback";
 import { fmtDateTime, pbxLocalToIso } from "../../lib/datetime";
 import { pagerLabels, type Paged } from "../../lib/pager";
 
@@ -173,7 +174,7 @@ export function RecordingsPage() {
         description={accessRec ? parties(accessRec) : undefined}
       >
         {access.isError ? (
-          <p className="text-sm text-[var(--text-muted)]">{tr("Could not load the access log")}</p>
+          <LoadError onRetry={() => void access.refetch()} />
         ) : !access.isFetched ? null : (access.data ?? []).length === 0 ? (
           <p className="text-sm text-[var(--text-muted)]">{tr("No one has opened this recording yet.")}</p>
         ) : (
@@ -238,6 +239,9 @@ export function RecordingsPage() {
         </form>
       </SectionCard>
       <SectionCard title={tr("Recordings")} icon={Disc} tone="blue" flush>
+        {list.isError ? (
+          <LoadError onRetry={() => void list.refetch()} />
+        ) : (
         <table className="table">
             <thead>
               <tr>
@@ -284,7 +288,8 @@ export function RecordingsPage() {
               )}
             </tbody>
           </table>
-        {total > 0 ? (
+        )}
+        {total > 0 && !list.isError ? (
           <Pagination
             page={page}
             pageSize={pageSize}

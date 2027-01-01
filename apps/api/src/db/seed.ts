@@ -76,11 +76,13 @@ async function seedLabDemo() {
   }
 
   const existingQ = await db.select().from(queues).limit(1);
+  let supportQueueId: string | null = null;
   if (!existingQ.length) {
     const [q] = await db
       .insert(queues)
       .values({ name: "Support", number: "300", strategy: "rrmemory" })
       .returning();
+    supportQueueId = q.id;
     await db.insert(queueMembers).values([
       { queueId: q.id, extensionId: extIds["101"], penalty: 0 },
       { queueId: q.id, extensionId: extIds["102"], penalty: 0 },
@@ -100,6 +102,8 @@ async function seedLabDemo() {
         name: "Business hours",
         timezone: "Europe/Istanbul",
         openDestType: "queue",
+        // A queue destination without a queue sends open-hours calls nowhere.
+        openDestId: supportQueueId,
         closedDestType: "voicemail",
         closedDestId: extIds["100"],
       })

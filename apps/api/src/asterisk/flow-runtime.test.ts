@@ -126,6 +126,8 @@ vi.mock("../lib/cdr.js", () => ({
   cdrIsOpen: vi.fn(() => false),
 }));
 
+vi.mock("../lib/cdr-trunk.js", () => ({ cdrSetTrunk: vi.fn(async () => true) }));
+
 vi.mock("../lib/recording-files.js", () => ({
   discardEmptyRecordingsForCall: vi.fn(async () => 0),
 }));
@@ -167,6 +169,7 @@ vi.mock("../lib/tts.js", () => ({
 import { ari } from "./ari.js";
 import { loadPublishedFlow, resolveDestination, isBlacklisted, resolveInbound } from "./routing.js";
 import { cdrAnswered, cdrEnd, cdrIsOpen, cdrStart } from "../lib/cdr.js";
+import { cdrSetTrunk } from "../lib/cdr-trunk.js";
 import {
   applyResolved,
   attachFlowRuntime,
@@ -952,6 +955,8 @@ describe("handleOutbound", () => {
       "monosip-trunk-dial",
     );
     expect(cdrStart).toHaveBeenCalled();
+    // The call record says which provider carried it.
+    expect(cdrSetTrunk).toHaveBeenCalledWith("ch-o", "trunk_abcdef12");
   });
 
   it("hands remaining route trunks to the dialplan for provider failover", async () => {
@@ -982,7 +987,7 @@ describe("stasisStart — monosip-inbound branches", () => {
   const inbound = (callerArg?: string, channelCaller = "1000") =>
     stasis({
       application: "monosip-inbound",
-      channel: { id: "ch-in", caller: { number: channelCaller } },
+      channel: { id: "ch-in", name: "PJSIP/trunk_abcdef12-00000007", caller: { number: channelCaller } },
       args: callerArg === undefined ? ["1000"] : ["1000", callerArg],
     });
 
@@ -994,6 +999,8 @@ describe("stasisStart — monosip-inbound branches", () => {
     await inbound();
 
     expect(cdrEnd).toHaveBeenCalledWith("ch-in", "BUSY");
+    // Even a refused call is recorded against the trunk it came in on.
+    expect(cdrSetTrunk).toHaveBeenCalledWith("ch-in", "PJSIP/trunk_abcdef12-00000007");
     expect(ari.hangup).toHaveBeenCalledWith("ch-in");
     // The call never reaches normal routing.
     expect(resolveInbound).not.toHaveBeenCalled();

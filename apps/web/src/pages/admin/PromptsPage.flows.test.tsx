@@ -145,6 +145,22 @@ describe("PromptsPage list", () => {
     expect(await screen.findByText("—", { selector: "td" })).toHaveAttribute("colspan", "7");
   });
 
+  it("shows an error with a retry instead of an empty table when the list cannot be loaded", async () => {
+    let fail = true;
+    apiGet.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/admin/tts/status") return tts;
+      if (fail) throw new Error("Internal error");
+      return promptRows;
+    });
+    renderPage(<PromptsPage />);
+    const alert = await screen.findByRole("alert");
+    expect(screen.queryByRole("table")).toBeNull();
+    fail = false;
+    await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("welcome")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("shows a dash for dates the browser locale cannot format", async () => {
     // An invalid BCP 47 tag makes toLocaleString throw RangeError.
     document.documentElement.lang = "en_US";
@@ -218,12 +234,46 @@ describe("PromptsPage create", () => {
     expect(within(dialog).getByRole("button", { name: "common.create" })).toBeInTheDocument();
   });
 
+  it("refuses a prompt that has a name but neither text nor audio", async () => {
+    renderPage(<PromptsPage />);
+    const dialog = await openCreate();
+    await userEvent.type(within(dialog).getByPlaceholderText("prompts.name"), "silent");
+    await userEvent.type(within(dialog).getByRole("textbox", { name: "TTS text" }), "   ");
+    await userEvent.click(within(dialog).getByRole("button", { name: "common.create" }));
+    expect(toastError).toHaveBeenCalledWith("prompts.contentRequired");
+    expect(apiPost).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+
+  it("forgets the chosen file and the text when the dialog is dismissed", async () => {
+    apiPost.mockResolvedValue({ id: "p9" });
+    renderPage(<PromptsPage />);
+    let dialog = await openCreate();
+    await userEvent.type(within(dialog).getByRole("textbox", { name: "TTS text" }), "old text");
+    await userEvent.upload(dialog.querySelector('input[type="file"]') as HTMLInputElement, wav());
+    expect(within(dialog).getByRole("button", { name: "prompts.createWithUpload" })).toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    dialog = await openCreate();
+    expect(within(dialog).queryByText(/greeting\.wav/)).toBeNull();
+    expect(within(dialog).getByPlaceholderText("prompts.name")).toHaveValue("");
+    expect(within(dialog).getByRole("textbox", { name: "TTS text" })).toHaveValue("");
+    // The next prompt is a plain TTS one: nothing of the dismissed upload is sent.
+    await userEvent.type(within(dialog).getByPlaceholderText("prompts.name"), "fresh");
+    await userEvent.type(within(dialog).getByRole("textbox", { name: "TTS text" }), "hello");
+    await userEvent.click(within(dialog).getByRole("button", { name: "prompts.createAndSpeak" }));
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith("/api/v1/admin/prompts", expect.objectContaining({ name: "fresh", ttsText: "hello" })));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("keeps the dialog open and toasts the error when saving fails", async () => {
     apiPost.mockRejectedValue(new Error("name taken"));
     renderPage(<PromptsPage />);
     const dialog = await openCreate();
     await userEvent.type(within(dialog).getByPlaceholderText("prompts.name"), "welcome");
-    await userEvent.click(within(dialog).getByRole("button", { name: "common.create" }));
+    await userEvent.type(within(dialog).getByRole("textbox", { name: "TTS text" }), "hi");
+    await userEvent.click(within(dialog).getByRole("button", { name: "prompts.createAndSpeak" }));
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("name taken"));
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     expect(within(dialog).getByPlaceholderText("prompts.name")).toHaveValue("welcome");
@@ -235,6 +285,7 @@ describe("PromptsPage create", () => {
     renderPage(<PromptsPage />);
     const dialog = await openCreate();
     await userEvent.type(within(dialog).getByPlaceholderText("prompts.name"), "x");
+    await userEvent.type(within(dialog).getByRole("textbox", { name: "TTS text" }), "hi");
     const form = dialog.querySelector("form") as HTMLFormElement;
     fireEvent.submit(form);
     await waitFor(() => expect(apiPost).toHaveBeenCalledTimes(1));
@@ -313,6 +364,15 @@ describe("PromptsPage create", () => {
     dialog = screen.getByRole("dialog");
     await userEvent.click(within(dialog).getByRole("button", { name: "prompts.createWithUpload" }));
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("Bad Gateway"));
+  });
+
+  it("opens the file picker from a button labelled in the app's language", async () => {
+    renderPage(<PromptsPage />);
+    const dialog = await openCreate();
+    const input = dialog.querySelector('input[type="file"]') as HTMLInputElement;
+    const click = vi.spyOn(input, "click");
+    await userEvent.click(within(dialog).getByRole("button", { name: "prompts.chooseFile" }));
+    expect(click).toHaveBeenCalled();
   });
 
   it("deselecting the file in the picker drops the attachment", async () => {

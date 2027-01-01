@@ -31,7 +31,7 @@ vi.mock("sonner", () => ({
   },
 }));
 
-import { MohPage } from "./MohPage";
+import { MohPage, uploadErrorText } from "./MohPage";
 import { deferred, renderPage } from "./admin-flows.helpers";
 import { reactHandler } from "./admin-cov.test-utils";
 
@@ -84,6 +84,16 @@ async function openClass(name: string) {
 const fileRow = (dialog: HTMLElement, f: string) =>
   within(dialog).getByText(f).closest("tr") as HTMLElement;
 
+/** Click a file's trash button and confirm the question that follows. */
+async function deleteFile(dialog: HTMLElement, f: string) {
+  await userEvent.click(within(fileRow(dialog, f)).getByRole("button", { name: "Delete" }));
+  const confirm = await screen.findByRole("alertdialog");
+  expect(confirm).toHaveTextContent(f);
+  expect(apiDelete).not.toHaveBeenCalled();
+  await userEvent.click(within(confirm).getByRole("button", { name: "Delete" }));
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+}
+
 describe("MohPage list", () => {
   it("lists classes with their file counts", async () => {
     renderPage(<MohPage />);
@@ -99,6 +109,15 @@ describe("MohPage list", () => {
     classes = [];
     renderPage(<MohPage />);
     expect(await screen.findByText("No MOH classes yet.")).toBeInTheDocument();
+  });
+
+  it("shows an error with a retry instead of the empty state when the list cannot be loaded", async () => {
+    apiGet.mockRejectedValueOnce(new Error("Internal error"));
+    renderPage(<MohPage />);
+    const alert = await screen.findByRole("alert");
+    expect(screen.queryByText("No MOH classes yet.")).toBeNull();
+    await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Jazz")).toBeInTheDocument();
   });
 });
 
@@ -218,7 +237,7 @@ describe("MohPage class delete", () => {
     renderPage(<MohPage />);
     const dialog = await openClass("Jazz");
     await userEvent.click(within(fileRow(dialog, "a.wav")).getByRole("button", { name: "Play" }));
-    await within(fileRow(dialog, "a.wav")).findByRole("button", { name: "Pause" });
+    await within(fileRow(dialog, "a.wav")).findByRole("button", { name: "Pause playback" });
     pause.mockClear();
 
     await userEvent.click(within(dialog).getAllByRole("button", { name: "Delete class" })[0]!);
@@ -238,7 +257,7 @@ describe("MohPage class delete", () => {
     renderPage(<MohPage />);
     const dialog = await openClass("Jazz");
     await userEvent.click(within(fileRow(dialog, "a.wav")).getByRole("button", { name: "Play" }));
-    await within(fileRow(dialog, "a.wav")).findByRole("button", { name: "Pause" });
+    await within(fileRow(dialog, "a.wav")).findByRole("button", { name: "Pause playback" });
     await userEvent.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     pause.mockClear();
@@ -283,7 +302,7 @@ describe("MohPage class dialog", () => {
     expect(url).toBe("/api/v1/admin/moh/m2/upload");
     expect(init).toMatchObject({ method: "POST", credentials: "include" });
     await waitFor(() =>
-      expect(toastSuccess).toHaveBeenCalledWith("Uploaded & converted to 8 kHz WAV: song.wav"),
+      expect(toastSuccess).toHaveBeenCalledWith("Uploaded and converted to 8 kHz WAV: song.wav"),
     );
     await waitFor(() => expect(apiGet.mock.calls.length).toBeGreaterThan(gets));
   });
@@ -299,6 +318,29 @@ describe("MohPage class dialog", () => {
     fetchImpl = async () => new Response("<html>", { status: 413, statusText: "Payload Too Large" });
     await userEvent.upload(input, mp3());
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("Payload Too Large"));
+  });
+
+  it("never shows converter output or server paths for a file that is not audio", async () => {
+    const ffmpeg =
+      "ffmpeg version 6.1 Copyright (c) 2000-2023\n  libavutil 58. 29.100\n/data/asterisk/moh/Empty/.upload-1-song.bin: Invalid data found when processing input";
+    fetchImpl = async () => new Response(JSON.stringify({ error: ffmpeg.slice(-500) }), { status: 400 });
+    renderPage(<MohPage />);
+    const dialog = await openClass("Empty");
+    await userEvent.upload(dialog.querySelector('input[type="file"]') as HTMLInputElement, mp3());
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("This file is not usable audio"));
+    expect(toastError).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a short server sentence and replaces anything technical", () => {
+    expect(uploadErrorText("File is larger than 40 MB")).toBe("File is larger than 40 MB");
+    expect(uploadErrorText("Unsupported audio format without ffmpeg. Upload WAV, or install ffmpeg in the API image (MP3/OGG/M4A).")).toBe(
+      "This file is not usable audio",
+    );
+    expect(uploadErrorText("File too small. Try another one.")).toBe("File too small.");
+    expect(uploadErrorText("/data/asterisk/moh/x/.upload-1.bin: Invalid data found")).toBe("This file is not usable audio");
+    expect(uploadErrorText("C:\\moh\\x.bin: Invalid data")).toBe("This file is not usable audio");
+    expect(uploadErrorText("x".repeat(200))).toBe("This file is not usable audio");
+    expect(uploadErrorText("  ")).toBe("This file is not usable audio");
   });
 
   it("shows the upload as pending and ignores clicks and empty picks meanwhile", async () => {
@@ -331,19 +373,19 @@ describe("MohPage playback", () => {
     expect(fetchMock).toHaveBeenCalledWith("/api/v1/admin/moh/m1/files/b%20c.wav/stream", {
       credentials: "include",
     });
-    const pauseBtn = await within(fileRow(dialog, "b c.wav")).findByRole("button", { name: "Pause" });
+    const pauseBtn = await within(fileRow(dialog, "b c.wav")).findByRole("button", { name: "Pause playback" });
     expect(audio.src).toBe("blob:moh");
 
     await userEvent.click(pauseBtn);
     expect(pause).toHaveBeenCalled();
     await userEvent.click(await within(fileRow(dialog, "b c.wav")).findByRole("button", { name: "Play" }));
-    await within(fileRow(dialog, "b c.wav")).findByRole("button", { name: "Pause" });
+    await within(fileRow(dialog, "b c.wav")).findByRole("button", { name: "Pause playback" });
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
     fireEvent.ended(audio);
     await within(fileRow(dialog, "b c.wav")).findByRole("button", { name: "Play" });
     fireEvent.play(audio);
-    await within(fileRow(dialog, "b c.wav")).findByRole("button", { name: "Pause" });
+    await within(fileRow(dialog, "b c.wav")).findByRole("button", { name: "Pause playback" });
     fireEvent.pause(audio);
     await within(fileRow(dialog, "b c.wav")).findByRole("button", { name: "Play" });
   });
@@ -352,7 +394,7 @@ describe("MohPage playback", () => {
     renderPage(<MohPage />);
     const dialog = await openClass("Jazz");
     await userEvent.click(within(fileRow(dialog, "a.wav")).getByRole("button", { name: "Play" }));
-    await userEvent.click(await within(fileRow(dialog, "a.wav")).findByRole("button", { name: "Pause" }));
+    await userEvent.click(await within(fileRow(dialog, "a.wav")).findByRole("button", { name: "Pause playback" }));
     play.mockRejectedValueOnce(new Error("NotAllowedError"));
     await userEvent.click(await within(fileRow(dialog, "a.wav")).findByRole("button", { name: "Play" }));
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("Playback failed: NotAllowedError"));
@@ -362,9 +404,9 @@ describe("MohPage playback", () => {
     renderPage(<MohPage />);
     const dialog = await openClass("Jazz");
     await userEvent.click(within(fileRow(dialog, "a.wav")).getByRole("button", { name: "Play" }));
-    await within(fileRow(dialog, "a.wav")).findByRole("button", { name: "Pause" });
+    await within(fileRow(dialog, "a.wav")).findByRole("button", { name: "Pause playback" });
     await userEvent.click(within(fileRow(dialog, "b c.wav")).getByRole("button", { name: "Play" }));
-    await within(fileRow(dialog, "b c.wav")).findByRole("button", { name: "Pause" });
+    await within(fileRow(dialog, "b c.wav")).findByRole("button", { name: "Pause playback" });
     expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:moh");
     expect(within(fileRow(dialog, "a.wav")).getByRole("button", { name: "Play" })).toBeInTheDocument();
   });
@@ -386,7 +428,7 @@ describe("MohPage playback", () => {
     const { unmount } = renderPage(<MohPage />);
     const dialog = await openClass("Jazz");
     await userEvent.click(within(fileRow(dialog, "a.wav")).getByRole("button", { name: "Play" }));
-    await within(fileRow(dialog, "a.wav")).findByRole("button", { name: "Pause" });
+    await within(fileRow(dialog, "a.wav")).findByRole("button", { name: "Pause playback" });
     vi.mocked(URL.revokeObjectURL).mockClear();
     unmount();
     expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:moh");
@@ -399,8 +441,8 @@ describe("MohPage file delete", () => {
     renderPage(<MohPage />);
     const dialog = await openClass("Jazz");
     await userEvent.click(within(fileRow(dialog, "b c.wav")).getByRole("button", { name: "Play" }));
-    await within(fileRow(dialog, "b c.wav")).findByRole("button", { name: "Pause" });
-    await userEvent.click(within(fileRow(dialog, "b c.wav")).getByRole("button", { name: "Delete" }));
+    await within(fileRow(dialog, "b c.wav")).findByRole("button", { name: "Pause playback" });
+    await deleteFile(dialog, "b c.wav");
 
     expect(apiDelete).toHaveBeenCalledWith("/api/v1/admin/moh/m1/files/b%20c.wav");
     expect(load).toHaveBeenCalled();
@@ -413,18 +455,28 @@ describe("MohPage file delete", () => {
     renderPage(<MohPage />);
     const dialog = await openClass("Jazz");
     await userEvent.click(within(fileRow(dialog, "a.wav")).getByRole("button", { name: "Play" }));
-    await within(fileRow(dialog, "a.wav")).findByRole("button", { name: "Pause" });
-    await userEvent.click(within(fileRow(dialog, "b c.wav")).getByRole("button", { name: "Delete" }));
+    await within(fileRow(dialog, "a.wav")).findByRole("button", { name: "Pause playback" });
+    await deleteFile(dialog, "b c.wav");
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Removed"));
     expect(load).not.toHaveBeenCalled();
-    expect(within(fileRow(dialog, "a.wav")).getByRole("button", { name: "Pause" })).toBeInTheDocument();
+    expect(within(fileRow(dialog, "a.wav")).getByRole("button", { name: "Pause playback" })).toBeInTheDocument();
+  });
+
+  it("keeps the file when the delete question is cancelled", async () => {
+    renderPage(<MohPage />);
+    const dialog = await openClass("Jazz");
+    await userEvent.click(within(fileRow(dialog, "a.wav")).getByRole("button", { name: "Delete" }));
+    const confirm = await screen.findByRole("alertdialog");
+    await userEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(apiDelete).not.toHaveBeenCalled();
   });
 
   it("toasts the plain error message when a file delete fails (regression)", async () => {
     apiDelete.mockRejectedValue(new Error("Permission denied"));
     renderPage(<MohPage />);
     const dialog = await openClass("Jazz");
-    await userEvent.click(within(fileRow(dialog, "a.wav")).getByRole("button", { name: "Delete" }));
+    await deleteFile(dialog, "a.wav");
     // Previously String(e) leaked an "Error: " prefix into the toast.
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("Permission denied"));
   });
@@ -436,7 +488,7 @@ describe("MohPage playback after unmount", () => {
     const dialog = await openClass("Jazz");
     await userEvent.click(within(fileRow(dialog, "a.wav")).getByRole("button", { name: "Play" }));
     const pauseClick = reactHandler(
-      await within(fileRow(dialog, "a.wav")).findByRole("button", { name: "Pause" }),
+      await within(fileRow(dialog, "a.wav")).findByRole("button", { name: "Pause playback" }),
       "onClick",
     );
     const otherClick = reactHandler(within(fileRow(dialog, "b c.wav")).getByRole("button", { name: "Play" }), "onClick");

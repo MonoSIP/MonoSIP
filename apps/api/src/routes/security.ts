@@ -11,7 +11,8 @@ import {
   listActiveIpBans,
   upsertIpBan,
 } from "../lib/ip-bans.js";
-import { listMemoryBans } from "../lib/login-guard.js";
+import { clearLoginFailures, listMemoryBans } from "../lib/login-guard.js";
+import { ipInRange, isCatchAllRange } from "../lib/ip-match.js";
 import { loadSecuritySettings } from "../lib/security-settings.js";
 import { buildFirewallExport } from "../lib/firewall-export.js";
 import { requireInternalSecret } from "../lib/internal-auth.js";
@@ -38,6 +39,8 @@ const BanIp = z
   .min(3)
   .max(64)
   .refine(isIpOrCidr, { message: "Expected an IP address or CIDR" });
+
+const CATCH_ALL_REFUSED = "A ban of every address (prefix /0) is not allowed";
 
 export async function securityRoutes(app: FastifyInstance) {
   app.get("/api/v1/admin/security/bans", async (req, reply) => {
@@ -67,6 +70,16 @@ export async function securityRoutes(app: FastifyInstance) {
         expiresMinutes: z.number().int().min(0).optional(),
       })
       .parse(req.body);
+    // Bans also feed the SIP ACL: either of these cuts the PBX off, and the
+    // second leaves nobody able to undo it from this address.
+    if (isCatchAllRange(body.ip)) {
+      return reply.code(400).send({ error: CATCH_ALL_REFUSED });
+    }
+    if (ipInRange(req.ip, body.ip)) {
+      return reply.code(400).send({
+        error: `This ban covers your own address (${req.ip}) and would lock you out`,
+      });
+    }
     const expiresAt =
       body.expiresMinutes && body.expiresMinutes > 0
         ? new Date(Date.now() + body.expiresMinutes * 60_000)
@@ -93,8 +106,11 @@ export async function securityRoutes(app: FastifyInstance) {
     if (!actor) return;
     const { id } = req.params as { id: string };
     // ip_bans.id is a uuid column: a malformed id would surface as a 500 from Postgres.
-    const ok = z.string().uuid().safeParse(id).success && (await deactivateIpBan(id));
-    if (!ok) return reply.code(404).send({ error: "Not found" });
+    const lifted = z.string().uuid().safeParse(id).success ? await deactivateIpBan(id) : null;
+    if (!lifted) return reply.code(404).send({ error: "Not found" });
+    // The login guard keeps its own lockout in memory; without this the address
+    // stays refused until that expires although the ban is gone.
+    clearLoginFailures(lifted.ip);
     await writeAudit({
       actor: actor as never,
       action: "security.unban",
@@ -154,6 +170,9 @@ export async function securityRoutes(app: FastifyInstance) {
         jail: z.string().optional(),
       })
       .parse(req.body);
+    if (isCatchAllRange(body.ip)) {
+      return reply.code(400).send({ error: CATCH_ALL_REFUSED });
+    }
     const expiresAt =
       body.bantime && body.bantime > 0
         ? new Date(Date.now() + body.bantime * 1000)

@@ -247,7 +247,7 @@ describe("settings", () => {
 
 describe("prompts", () => {
   it("creates a prompt row", async () => {
-    const res = await post("/api/v1/admin/prompts", { name: "Test Prompt", language: "tr" });
+    const res = await post("/api/v1/admin/prompts", { name: "Test Prompt", language: "tr", ttsText: "Merhaba" });
     expect(res.statusCode).toBe(200);
     const body = res.json() as { id: string; name: string; language: string };
     expect(body.language).toBe("tr");
@@ -258,7 +258,7 @@ describe("prompts", () => {
   });
 
   it("defaults language to en", async () => {
-    const res = await post("/api/v1/admin/prompts", { name: "Test Prompt" });
+    const res = await post("/api/v1/admin/prompts", { name: "Test Prompt", ttsText: "Hello" });
     expect((res.json() as { language: string }).language).toBe("en");
   });
 
@@ -294,7 +294,7 @@ describe("prompts", () => {
   });
 
   it("GET /prompts lists the created prompt", async () => {
-    const created0 = await post("/api/v1/admin/prompts", { name: "Test Prompt" });
+    const created0 = await post("/api/v1/admin/prompts", { name: "Test Prompt", ttsText: "Hello" });
     const id = (created0.json() as { id: string }).id;
 
     const list = await app.inject({ method: "GET", url: "/api/v1/admin/prompts", headers: H() });

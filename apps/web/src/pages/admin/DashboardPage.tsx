@@ -18,6 +18,7 @@ import { api } from "../../lib/api";
 import { Button, PageHeader, SectionCard, SelectInput, StatTile, usePendingAction } from "../../components/ui";
 import { LiveDot } from "../../components/motion";
 import { tr } from "../../i18n";
+import { LoadError } from "../../components/feedback";
 
 /** Presence words (server: lib/presence.ts) — DND comes from the extensions table. */
 const PRESENCE_LABEL: Record<string, string> = {
@@ -102,6 +103,17 @@ export function DashboardPage() {
     }
   }, [extensions.data, live.data?.extensions, listenerExt, listenerPicked]);
 
+  // TV mode covers the whole app, including the navigation: Escape is the way out
+  // a viewer expects from any full-screen view.
+  useEffect(() => {
+    if (!tv) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setTv(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [tv]);
+
   async function spy(id: string, mode: "listen" | "whisper" | "barge") {
     try {
       await api.post(`/api/v1/admin/live/calls/${id}/spy`, {
@@ -131,6 +143,10 @@ export function DashboardPage() {
   const queues = live.data?.queues ?? [];
   const calls = live.data?.calls ?? [];
   const extList = extensions.data ?? [];
+  // Calls, queues, trunks and presence all come from the one live request. Once it
+  // fails, what is on screen is no longer live, so each card says so.
+  const liveError = live.isError ? <LoadError onRetry={() => void live.refetch()} /> : null;
+  const statValue = (v: number | string) => (summary.isError ? "—" : v);
 
   return (
     <div className={tv ? "fixed inset-0 z-50 overflow-auto bg-[var(--bg)] p-8" : ""}>
@@ -194,19 +210,19 @@ export function DashboardPage() {
         <StatTile
           icon={PhoneOutgoing}
           label={t("reports.answered")}
-          value={summary.data?.answered ?? 0}
+          value={statValue(summary.data?.answered ?? 0)}
           tone="success"
         />
         <StatTile
           icon={PhoneMissed}
           label={t("reports.missed")}
-          value={summary.data?.missed ?? 0}
+          value={statValue(summary.data?.missed ?? 0)}
           tone="danger"
         />
         <StatTile
           icon={Clock3}
           label={t("reports.avgTalk")}
-          value={`${summary.data?.avgDuration ?? 0}s`}
+          value={statValue(`${summary.data?.avgDuration ?? 0}s`)}
           tone="blue"
         />
       </div>
@@ -217,6 +233,7 @@ export function DashboardPage() {
         flush
         actions={<span className="badge tabular-nums">{calls.length}</span>}
       >
+            {liveError ?? (
             <table className="table">
               <thead>
                 <tr>
@@ -293,6 +310,7 @@ export function DashboardPage() {
                 )}
               </tbody>
             </table>
+            )}
       </SectionCard>
       <div className="settings-columns">
         <div className="settings-columns-side">
@@ -303,6 +321,7 @@ export function DashboardPage() {
             flush
             actions={<span className="badge tabular-nums">{queues.length}</span>}
           >
+            {liveError ?? (
             <table className="table">
               <thead>
                 <tr>
@@ -331,6 +350,7 @@ export function DashboardPage() {
                 )}
               </tbody>
             </table>
+            )}
           </SectionCard>
         </div>
         <div className="settings-columns-side">
@@ -340,7 +360,7 @@ export function DashboardPage() {
             tone="cyan"
             actions={<span className="badge tabular-nums">{trunks.length}</span>}
           >
-            {trunks.length === 0 ? (
+            {liveError ?? (trunks.length === 0 ? (
               <span className="text-sm text-[var(--text-muted)]">{tr("No trunks")}</span>
             ) : (
               <div className="flex flex-wrap gap-2">
@@ -354,7 +374,7 @@ export function DashboardPage() {
                   );
                 })}
               </div>
-            )}
+            ))}
           </SectionCard>
           <SectionCard
             title={tr("Extensions")}
@@ -362,7 +382,7 @@ export function DashboardPage() {
             tone="blue"
             actions={<span className="badge tabular-nums">{presence.length}</span>}
           >
-            {presence.length === 0 ? (
+            {liveError ?? (presence.length === 0 ? (
               <span className="text-sm text-[var(--text-muted)]">{tr("No presence data yet")}</span>
             ) : (
               <div className="flex flex-wrap gap-2">
@@ -376,7 +396,7 @@ export function DashboardPage() {
                   </span>
                 ))}
               </div>
-            )}
+            ))}
           </SectionCard>
         </div>
       </div>

@@ -21,7 +21,6 @@ import {
   spendLimits,
 } from "../db/schema.js";
 import { decrypt, scryptVerify } from "../lib/crypto.js";
-import { parseCsvLine } from "./admin-extensions.js";
 
 /**
  * Admin extension flows end to end: create conflicts, PATCH, call forwarding,
@@ -425,7 +424,7 @@ describe("POST /extensions/:id/reset-password", () => {
 describe("spend limits", () => {
   const url = (id: string) => `/api/v1/admin/extensions/${id}/spend-limit`;
 
-  it("reads nulls when unset, stores limits with defaults, and clears them", async () => {
+  it("reads nulls when unset, keeps a null limit unlimited, and clears them", async () => {
     const id = fx.extensionId;
     let res = await app.inject({ method: "GET", url: url(id), headers: H() });
     expect(res.json()).toEqual({ dailyLimitMinutes: null, monthlyLimitMinutes: null });
@@ -438,7 +437,7 @@ describe("spend limits", () => {
     });
     expect(res.json()).toEqual({ ok: true });
     res = await app.inject({ method: "GET", url: url(id), headers: H() });
-    expect(res.json()).toEqual({ dailyLimitMinutes: 30, monthlyLimitMinutes: 20000 });
+    expect(res.json()).toEqual({ dailyLimitMinutes: 30, monthlyLimitMinutes: null });
 
     res = await app.inject({
       method: "PUT",
@@ -447,7 +446,7 @@ describe("spend limits", () => {
       payload: { dailyLimitMinutes: null, monthlyLimitMinutes: 900 },
     });
     res = await app.inject({ method: "GET", url: url(id), headers: H() });
-    expect(res.json()).toEqual({ dailyLimitMinutes: 1000, monthlyLimitMinutes: 900 });
+    expect(res.json()).toEqual({ dailyLimitMinutes: null, monthlyLimitMinutes: 900 });
 
     res = await app.inject({
       method: "PUT",
@@ -504,7 +503,7 @@ describe("CSV export / import", () => {
     expect(res.headers["content-type"]).toContain("text/csv");
     expect(res.headers["content-disposition"]).toContain("extensions.csv");
     const lines = res.body.split("\n");
-    expect(lines[0]).toBe("number,name,email,dnd,portalEnabled");
+    expect(lines[0]).toBe("\uFEFFnumber,name,email,dnd,portalEnabled");
     expect(lines).toContain(`${ext.number},Flow Ext,csv@example.com,false,true`);
   });
 
@@ -612,14 +611,5 @@ describe("CSV export / import", () => {
       payload: { csv: "10,x" },
     });
     expect(ext.statusCode).toBe(401);
-  });
-});
-
-describe("parseCsvLine", () => {
-  it("splits plain, quoted and escaped cells", () => {
-    expect(parseCsvLine("a, b ,c")).toEqual(["a", "b", "c"]);
-    expect(parseCsvLine('1,"x, y","say ""hi"""')).toEqual(["1", "x, y", 'say "hi"']);
-    expect(parseCsvLine('1, "padded" ,')).toEqual(["1", "padded", ""]);
-    expect(parseCsvLine('a"b,c')).toEqual(['a"b', "c"]);
   });
 });

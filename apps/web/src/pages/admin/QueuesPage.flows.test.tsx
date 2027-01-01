@@ -90,6 +90,14 @@ async function openCreate() {
   return screen.findByRole("dialog");
 }
 
+/** Answers the delete confirmation and returns the text it asked. */
+async function confirmDelete() {
+  const ask = await screen.findByRole("alertdialog");
+  const text = ask.textContent ?? "";
+  await userEvent.click(within(ask).getByRole("button", { name: "Delete" }));
+  return text;
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
 });
@@ -113,8 +121,11 @@ describe("QueuesPage list", () => {
     renderPage();
 
     const row = (await screen.findByText("Sales")).closest("tr") as HTMLElement;
-    expect(within(row).getByText("off")).toBeInTheDocument();
-    expect(within(row).getByRole("button", { name: "201 ⏸" })).toHaveAttribute("title", "penalty 0");
+    expect(within(row).getByText("Off")).toBeInTheDocument();
+    // The stored strategy identifier is shown by its readable name.
+    expect(within(row).getByText("Ring all")).toBeInTheDocument();
+    expect(within(row).queryByText("ringall")).not.toBeInTheDocument();
+    expect(within(row).getByRole("button", { name: "201 ⏸" })).toHaveAttribute("title", "Penalty 0");
     expect(within(row).getByRole("button", { name: "? p2" })).toBeInTheDocument();
     // A queue without a members array still renders.
     expect(screen.getByText("Bare")).toBeInTheDocument();
@@ -142,7 +153,7 @@ describe("QueuesPage list", () => {
     renderPage();
 
     await userEvent.click(await screen.findByRole("button", { name: "201" }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Error: not a member"));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("not a member"));
   });
 });
 
@@ -156,7 +167,7 @@ describe("QueuesPage create", () => {
 
     await userEvent.type(d.getByLabelText("extensions.number"), "810");
     await userEvent.type(d.getByLabelText("extensions.name"), "Support");
-    await chooseOption(d.getByLabelText("queues.strategy"), "linear");
+    await chooseOption(d.getByLabelText("queues.strategy"), "In listed order");
     setNumber(d.getByLabelText("Max wait (s)"), "60");
     setNumber(d.getByLabelText("Max callers"), "5");
     setNumber(d.getByLabelText("Agent ring (s)"), "20");
@@ -502,8 +513,23 @@ describe("QueuesPage delete", () => {
     renderPage();
 
     await userEvent.click(await screen.findByRole("button", { name: "common.delete" }));
+    // Nothing is deleted until the question naming the queue is answered.
+    await screen.findByRole("alertdialog");
+    expect(apiDelete).not.toHaveBeenCalled();
+    expect(await confirmDelete()).toContain("queue 800 — Sales");
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Queue deleted"));
     expect(apiDelete).toHaveBeenCalledWith("/api/v1/admin/queues/q1");
+  });
+
+  it("keeps the queue when the confirmation is cancelled", async () => {
+    seed([{ id: "q1", number: "800", name: "Sales", strategy: "ringall", members: [] }]);
+    renderPage();
+
+    await userEvent.click(await screen.findByRole("button", { name: "common.delete" }));
+    const ask = await screen.findByRole("alertdialog");
+    await userEvent.click(within(ask).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(apiDelete).not.toHaveBeenCalled();
   });
 
   it("toasts a failed delete", async () => {
@@ -512,6 +538,7 @@ describe("QueuesPage delete", () => {
     renderPage();
 
     await userEvent.click(await screen.findByRole("button", { name: "common.delete" }));
+    await confirmDelete();
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("queue in use by a route"));
   });
 
@@ -522,9 +549,11 @@ describe("QueuesPage delete", () => {
 
     const btn = await screen.findByRole("button", { name: "common.delete" });
     await userEvent.click(btn);
+    await confirmDelete();
     await waitFor(() => expect(apiDelete).toHaveBeenCalledTimes(1));
     fireEvent.click(btn);
     expect(apiDelete).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
   });
 });
 
@@ -622,14 +651,17 @@ describe("QueuesPage guards and edge payloads", () => {
     const rowOf = (name: string) => screen.getByText(name).closest("tr") as HTMLElement;
     await screen.findByText("Support");
     await userEvent.click(within(rowOf("Sales")).getByRole("button", { name: "common.delete" }));
+    await confirmDelete();
     await waitFor(() => expect(apiDelete).toHaveBeenCalledTimes(1));
 
     const pendingBtn = within(rowOf("Sales")).getByRole("button", { name: "common.delete" });
     await waitFor(() => expect(pendingBtn).toBeDisabled());
     invokeClick(pendingBtn);
     expect(apiDelete).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
 
     await userEvent.click(within(rowOf("Support")).getByRole("button", { name: "common.delete" }));
+    await confirmDelete();
     await waitFor(() => expect(apiDelete).toHaveBeenCalledTimes(2));
     expect(apiDelete).toHaveBeenLastCalledWith("/api/v1/admin/queues/q2");
   });
@@ -660,5 +692,66 @@ describe("QueuesPage guards and edge payloads", () => {
     await waitFor(() => expect(within(dialog).getByRole("button", { name: "common.save" })).toBeDisabled());
     fireEvent.submit(dialog.querySelector("form")!);
     expect(apiPatch).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows a load error with a retry instead of an empty table when the list request fails", async () => {
+    let fail = true;
+    apiGet.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/admin/queues") {
+        if (fail) throw new Error("Internal error");
+        return [{ id: "q1", number: "800", name: "Sales", strategy: "ringall", members: [] }];
+      }
+      return [];
+    });
+    renderPage();
+
+    const alert = await screen.findByRole("alert");
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    fail = false;
+    await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Sales")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("shows an unknown stored strategy as stored", async () => {
+    seed([{ id: "q1", number: "800", name: "Sales", strategy: "wrandom", members: [] }]);
+    renderPage();
+    expect(await screen.findByText("wrandom")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["-5", "negative"],
+    ["2.5", "fractional"],
+  ])("refuses a max wait of %s (%s) and names the field", async (value) => {
+    seed([]);
+    renderPage();
+    const dialog = await openCreate();
+    const d = within(dialog);
+
+    await userEvent.type(d.getByLabelText("extensions.number"), "813");
+    await userEvent.type(d.getByLabelText("extensions.name"), "Wait");
+    setNumber(d.getByLabelText("Max wait (s)"), value);
+    // The browser's own min check is bypassed here; the page must still refuse.
+    fireEvent.submit(dialog.querySelector("form")!);
+
+    expect(toastError).toHaveBeenCalledWith("Max wait must be a whole number of seconds, 0 or more");
+    expect(apiPost).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+
+  it("refuses an overflow destination whose type needs a target when none is chosen", async () => {
+    seed([]);
+    renderPage();
+    const dialog = await openCreate();
+    const d = within(dialog);
+
+    await userEvent.type(d.getByLabelText("extensions.number"), "813");
+    await userEvent.type(d.getByLabelText("extensions.name"), "Lost");
+    // Second "Type" select belongs to the Full overflow picker.
+    await chooseOption(d.getAllByLabelText("Type")[1]!, "External number");
+    await userEvent.click(d.getByRole("button", { name: "common.create" }));
+
+    expect(toastError).toHaveBeenCalledWith("Full overflow: choose a target");
+    expect(apiPost).not.toHaveBeenCalled();
   });
 });

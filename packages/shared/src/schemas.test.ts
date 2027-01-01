@@ -144,7 +144,7 @@ describe("routing schemas", () => {
   it("inbound/outbound routes", () => {
     expect(InboundRouteSchema.parse({ did: "1", destType: "hangup", destId: null }).priority).toBe(100);
     expect(OutboundRouteSchema.safeParse({ name: "a", pattern: "0X.", trunkIds: [] }).success).toBe(false);
-    expect(OutboundRouteSchema.parse({ name: "a", pattern: "0X.", trunkIds: ["t"] })).toMatchObject({
+    expect(OutboundRouteSchema.parse({ name: "a", pattern: "0X.", trunkIds: ["11111111-1111-4111-8111-111111111111"] })).toMatchObject({
       stripPrefix: 0,
       prepend: "",
       requiredPermission: "localFixed",
@@ -153,9 +153,9 @@ describe("routing schemas", () => {
   });
   it("ring groups and queues", () => {
     expect(RingGroupSchema.parse({ name: "g", number: "600" })).toMatchObject({ strategy: "ringall", memberIds: [] });
-    const q = QueueSchema.parse({ name: "q", number: "700", voice: "kokoro", members: [{ extensionId: "e" }] });
+    const q = QueueSchema.parse({ name: "q", number: "700", voice: "kokoro", members: [{ extensionId: "11111111-1111-4111-8111-111111111111" }] });
     expect(q.voice).toBeNull();
-    expect(q.members[0]).toEqual({ extensionId: "e", penalty: 0, paused: false });
+    expect(q.members[0]).toEqual({ extensionId: "11111111-1111-4111-8111-111111111111", penalty: 0, paused: false });
     expect(QueueSchema.parse({ name: "q", number: "700", voice: "male" }).voice).toBe("male");
     expect(QueueSchema.safeParse({ name: "q", number: "700", voice: "robot" }).success).toBe(false);
   });
@@ -166,6 +166,13 @@ describe("schedule schemas", () => {
     expect(ScheduleRangeSchema.parse({ dayOfWeek: 1, startTime: "09:00", endTime: "18:00", status: "open" })).toBeTruthy();
     expect(ScheduleRangeSchema.parse({ dayOfWeek: 1, startTime: "00:00", endTime: "23:59", status: "lunch" })).toBeTruthy();
     // 24:00 lets a range cover the last minute of the day (ranges end exclusively).
+    // An end before the start runs past midnight; 00:00-00:00 is the whole day.
+    for (const [startTime, endTime] of [["22:00", "06:00"], ["18:00", "00:00"], ["00:00", "00:00"]]) {
+      expect(ScheduleRangeSchema.safeParse({ dayOfWeek: 1, startTime, endTime, status: "open" }).success, startTime).toBe(true);
+    }
+    const flat = ScheduleRangeSchema.safeParse({ dayOfWeek: 1, startTime: "09:00", endTime: "09:00", status: "open" });
+    expect(flat.success).toBe(false);
+    expect(flat.error?.issues[0]).toMatchObject({ path: ["endTime"], message: "The end time must differ from the start time" });
     expect(ScheduleRangeSchema.parse({ dayOfWeek: 1, startTime: "00:00", endTime: "24:00", status: "open" })).toBeTruthy();
   });
   it("rejects impossible clock times", () => {
@@ -185,6 +192,8 @@ describe("misc schemas", () => {
     expect(BlacklistSchema.parse({ pattern: "0850" }).direction).toBe("inbound");
     expect(WebhookSchema.safeParse({ url: "not a url", events: [] }).success).toBe(false);
     expect(WebhookSchema.parse({ url: "https://x.test/h", events: ["call.ended"] }).active).toBe(true);
+    // No event means the webhook is never called.
+    expect(WebhookSchema.safeParse({ url: "https://x.test/h", events: [] }).success).toBe(false);
     expect(PortalLoginSchema.safeParse({ extension: "1", password: "x" }).success).toBe(false);
     expect(AdminLoginSchema.safeParse({ email: "a@b.co", password: "x" }).success).toBe(true);
   });

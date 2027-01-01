@@ -1,4 +1,4 @@
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { pickOption, renderPage, ue } from "./admin-flows.test-utils";
 
@@ -277,6 +277,40 @@ describe("DashboardPage", () => {
     expect(container.firstElementChild).toHaveClass("fixed");
     await ue().click(screen.getByRole("button", { name: "Exit TV" }));
     expect(container.firstElementChild).not.toHaveClass("fixed");
+  });
+
+  it("leaves TV mode on Escape and ignores other keys", async () => {
+    // Regression: the full-screen view had no keyboard exit.
+    const { container } = renderPage(<DashboardPage />);
+    await ue().click(await screen.findByRole("button", { name: "TV mode" }));
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(container.firstElementChild).toHaveClass("fixed");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(container.firstElementChild).not.toHaveClass("fixed");
+    expect(screen.getByRole("button", { name: "TV mode" })).toBeInTheDocument();
+  });
+
+  it("says the live data could not be loaded instead of showing empty cards, and retries", async () => {
+    // Regression: a failed request looked like "no calls, no trunks, nobody registered".
+    const answer = apiGet.getMockImplementation()!;
+    apiGet.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/admin/live/calls" || path === "/api/v1/admin/reports/summary") throw new Error("down");
+      return answer(path);
+    });
+    renderPage(<DashboardPage />);
+    // Active calls, queues, trunks and extensions.
+    await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(4));
+    expect(screen.queryByText("No trunks")).toBeNull();
+    expect(screen.queryByText("No presence data yet")).toBeNull();
+    // The report tiles do not claim zero calls either.
+    expect(screen.queryByText("0s")).toBeNull();
+    expect(screen.getAllByText("—")).toHaveLength(3);
+
+    apiGet.mockImplementation(answer);
+    await ue().click(within(screen.getAllByRole("alert")[0]!).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("No trunks")).toBeInTheDocument();
+    expect(screen.getByText("No presence data yet")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });
 

@@ -7,6 +7,7 @@ import { acknowledgeMissed } from "../../lib/acknowledge-missed";
 import { api } from "../../lib/api";
 import { callPeer } from "../../lib/call-peer";
 import { Button, PageHeader, SectionCard } from "../../components/ui";
+import { LoadError } from "../../components/feedback";
 import { fmtDateTime } from "../../lib/datetime";
 
 type Tab = "all" | "inbound" | "outbound" | "missed";
@@ -66,11 +67,14 @@ export function MyCallsPage() {
   });
 
   const tabs: Array<{ id: Tab; label: string }> = [
-    { id: "all", label: "All" },
-    { id: "inbound", label: "Inbound" },
-    { id: "outbound", label: "Outbound" },
-    { id: "missed", label: "Missed" },
+    { id: "all", label: t("portal.callsAll") },
+    { id: "inbound", label: t("portal.callsInbound") },
+    { id: "outbound", label: t("portal.callsOutbound") },
+    { id: "missed", label: t("portal.callsMissed") },
   ];
+
+  /** Call results and callback states arrive as codes; unknown ones are shown as sent. */
+  const statusLabel = (code: string) => t(`portal.callStatus.${code}`, { defaultValue: code });
 
   return (
     <div className="space-y-4">
@@ -88,14 +92,14 @@ export function MyCallsPage() {
         ))}
       </div>
       {tab === "missed" && (missed.data ?? []).length > 0 && (
-        <SectionCard title="Pending missed" icon={History} tone="blue">
+        <SectionCard title={t("portal.callsPendingMissed")} icon={History} tone="blue">
           <ul className="call-list">
             {missed.data?.map((m) => (
               <li key={m.id} className="call-row">
                 <div className="call-row-main">
                   <span className="call-row-peer font-mono">{m.number}</span>
                   <span className="call-row-meta">
-                    {fmtDateTime(m.at)} · {m.status}
+                    {fmtDateTime(m.at)} · {statusLabel(m.status)}
                   </span>
                 </div>
                 <Button
@@ -110,7 +114,10 @@ export function MyCallsPage() {
           </ul>
         </SectionCard>
       )}
-      {list.isFetched && filtered.length === 0 ? (
+      {list.isError ? (
+        // A failed request is not "no calls": say so and offer another try.
+        <LoadError onRetry={() => void list.refetch()} />
+      ) : list.isFetched && filtered.length === 0 ? (
         <div className="vm-empty" role="status">
           <span className="vm-empty-mark" aria-hidden="true">
             <History size={22} strokeWidth={2.25} />
@@ -123,7 +130,7 @@ export function MyCallsPage() {
           <p>{t("portal.callsEmpty")}</p>
         </div>
       ) : filtered.length === 0 ? null : (
-        <SectionCard title="Call history" icon={History} tone="blue">
+        <SectionCard title={t("portal.callsHistory")} icon={History} tone="blue">
           <ul className="call-list">
             {filtered.map((c) => {
               const num = callPeer(c, me.data?.number);
@@ -136,7 +143,7 @@ export function MyCallsPage() {
                       <span className="font-mono">{c.callee}</span>
                     </span>
                     <span className="call-row-meta">
-                      {fmtDateTime(c.startedAt)} · {c.disposition}
+                      {fmtDateTime(c.startedAt)} · {statusLabel(c.disposition)}
                     </span>
                   </div>
                   {num && (

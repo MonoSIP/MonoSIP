@@ -49,7 +49,7 @@ vi.mock("node:child_process", () => ({
   }),
 }));
 
-import { mohClassDir, promptAudioToWav, writeMohAudioFile } from "./moh-audio.js";
+import { audioErrorForClient, mohClassDir, promptAudioToWav, writeMohAudioFile } from "./moh-audio.js";
 
 const root = mkdtempSync(path.join(tmpdir(), "monosip-moh-"));
 cfg.asterisk.configDir = root;
@@ -91,8 +91,12 @@ beforeEach(() => {
 });
 
 describe("mohClassDir", () => {
-  it("sanitizes the class name into the shared moh root", () => {
-    expect(mohClassDir("on hold/../x")).toBe(path.join(root, "moh", "on_hold_.._x"));
+  it("gives each class its own directory in the shared moh root", () => {
+    expect(mohClassDir("lobby")).toBe(path.join(root, "moh", "lobby"));
+    const dir = mohClassDir("on hold/../x");
+    expect(path.dirname(dir)).toBe(path.join(root, "moh"));
+    expect(path.basename(dir)).toMatch(/^on_hold_\.\._x~[0-9a-f]{16}$/);
+    expect(dir).not.toBe(mohClassDir("on_hold_.._x"));
     expect(mohClassDir("")).toBe(path.join(root, "moh", "default"));
   });
 });
@@ -242,5 +246,28 @@ describe("writeMohAudioFile", () => {
     noFmt.writeUInt32LE(28, 16);
     const r = await writeMohAudioFile("nofmt", "n.wav", noFmt);
     expect(r.converted).toBe(true);
+  });
+});
+
+describe("audioErrorForClient", () => {
+  it("keeps ffmpeg output and server paths out of the reply, and in the log", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    ff.convert = "fail";
+    const failure = await promptAudioToWav(Buffer.from("x"), "ogg").catch((e: Error) => e);
+    expect((failure as Error).message).toContain("Invalid data found");
+    expect(audioErrorForClient(failure)).toBe("This file is not usable audio");
+    expect(audioErrorForClient(new Error("ENOENT: no such file, open '/data/asterisk/moh/x/a.wav'"))).toBe(
+      "This file is not usable audio",
+    );
+    expect(warn).toHaveBeenCalledWith("[audio] upload not stored:", failure);
+    warn.mockRestore();
+  });
+
+  it("passes on a refusal that was written for the uploader", async () => {
+    ff.probe = "missing";
+    const refusal = await promptAudioToWav(Buffer.from("ID3mp3"), "mp3").catch((e: Error) => e);
+    expect(audioErrorForClient(refusal)).toMatch(/needs ffmpeg/);
+    const moh = await writeMohAudioFile("nope", "a.mp3", Buffer.from("ID3mp3")).catch((e: Error) => e);
+    expect(audioErrorForClient(moh)).toMatch(/Unsupported audio format without ffmpeg/);
   });
 });

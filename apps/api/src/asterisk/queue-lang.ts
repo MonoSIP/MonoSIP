@@ -12,13 +12,17 @@ const VOICE_SUFFIX: Record<string, { suffix: string; langs: ReadonlyArray<"tr" |
   "ema-lightning": { suffix: "ema", langs: ["tr"] },
 };
 
+/** Own keys only: a stored voice such as "constructor" must not resolve to Object.prototype. */
+const voiceOf = (voice: string | null | undefined) =>
+  voice && Object.hasOwn(VOICE_SUFFIX, voice) ? VOICE_SUFFIX[voice] : undefined;
+
 /**
  * Asterisk channel language for a queue: `tr`, or a variant such as `tr_ema`
  * whose sounds/<variant> folder holds that voice's clips. Asterisk looks a file
  * up in `tr_ema/` first and falls back to `tr/`, so an unbuilt pack still speaks.
  */
 export function queueSoundLanguage(lang: "tr" | "en", voice: string | null | undefined): string {
-  const v = voice ? VOICE_SUFFIX[voice] : undefined;
+  const v = voiceOf(voice);
   return v && v.langs.includes(lang) ? `${lang}_${v.suffix}` : lang;
 }
 
@@ -42,7 +46,7 @@ export function queueVoiceLanguages(
   queueLang: string | null | undefined,
   voice: string | null | undefined,
 ): Array<"tr" | "en"> {
-  const v = voice ? VOICE_SUFFIX[voice] : undefined;
+  const v = voiceOf(voice);
   if (!v) return [];
   const langs: Array<"tr" | "en"> = queueLang === "tr" || queueLang === "en" ? [queueLang] : ["tr", "en"];
   return langs.filter((l) => v.langs.includes(l));

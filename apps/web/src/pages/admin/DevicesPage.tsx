@@ -4,6 +4,7 @@ import { Copy, Cpu, List, Network, QrCode, Smartphone, Trash2 } from "lucide-rea
 import { toast } from "sonner";
 import { api } from "../../lib/api";
 import { Button, IconBtn, Modal, PageHeader, SectionCard, SelectField, TextField, usePendingAction } from "../../components/ui";
+import { LoadError, useConfirmDelete } from "../../components/feedback";
 import { tr } from "../../i18n";
 
 type Ext = { id: string; number: string; name: string };
@@ -17,6 +18,11 @@ type Dev = {
 
 const PROFILES = ["softphone", "yealink", "fanvil", "grandstream", "generic"] as const;
 
+/** A MAC address is 12 hex digits, however the phone's label groups them. */
+function isMac(value: string): boolean {
+  return /^[0-9a-f]{12}$/i.test(value.replace(/[:.\-\s]/g, ""));
+}
+
 export function DevicesPage() {
   const qc = useQueryClient();
   const actions = usePendingAction();
@@ -27,6 +33,10 @@ export function DevicesPage() {
   const [formOpen, setFormOpen] = useState(false);
   const [qr, setQr] = useState<string | null>(null);
   const [provisionUrl, setProvisionUrl] = useState<string | null>(null);
+  const { confirmDelete, dialog: deleteDialog } = useConfirmDelete();
+  // Optional, but a mistyped one would never match the phone asking for its config.
+  const macInvalid = mac.trim() !== "" && !isMac(mac.trim());
+  const macMessage = tr("MAC address must be 12 hex digits, e.g. aa:bb:cc:dd:ee:ff");
 
   const exts = useQuery({
     queryKey: ["extensions"],
@@ -82,6 +92,9 @@ export function DevicesPage() {
           </Button>
         }
       >
+        {devices.isError ? (
+          <LoadError onRetry={() => void devices.refetch()} />
+        ) : (
         <table className="table">
             <thead>
               <tr>
@@ -115,7 +128,7 @@ export function DevicesPage() {
                             label={tr("QR")}
                             pending={actions.isPending(`qr:${d.id}`)}
                             onClick={() =>
-                              void actions.run(`qr:${d.id}`, () => showQr(d.id).catch((e) => toast.error(String(e))))
+                              void actions.run(`qr:${d.id}`, () => showQr(d.id).catch((e: Error) => toast.error(e.message)))
                             }
                           />
                           <IconBtn
@@ -124,14 +137,23 @@ export function DevicesPage() {
                             danger
                             pending={actions.isPending(`delete:${d.id}`)}
                             onClick={() =>
-                              void actions.run(`delete:${d.id}`, async () => {
-                                try {
-                                  await api.delete(`/api/v1/admin/devices/${d.id}`);
-                                  void qc.invalidateQueries({ queryKey: ["devices"] });
-                                } catch (e) {
-                                  toast.error(String(e));
-                                }
-                              })
+                              confirmDelete(
+                                tr("device {{v0}} of extension {{v1}}", {
+                                  v0: d.mac ?? d.model ?? "—",
+                                  v1: ext?.number ?? d.extensionId.slice(0, 8),
+                                }),
+                                () =>
+                                  actions.run(`delete:${d.id}`, async () => {
+                                    try {
+                                      await api.delete(`/api/v1/admin/devices/${d.id}`);
+                                      toast.success(tr("Device deleted"));
+                                    } catch (e) {
+                                      toast.error((e as Error).message);
+                                    }
+                                    // Also after a refusal: the device may already be gone.
+                                    void qc.invalidateQueries({ queryKey: ["devices"] });
+                                  }),
+                              )
                             }
                           />
                         </div>
@@ -142,7 +164,9 @@ export function DevicesPage() {
               )}
             </tbody>
           </table>
+        )}
       </SectionCard>
+      {deleteDialog}
       {qr && (
         <Modal open onOpenChange={(next) => { if (!next) { setQr(null); setProvisionUrl(null); } }} title={tr("SIP QR")}>
           <img src={qr} alt="SIP QR" className="h-48 w-48 rounded" />
@@ -177,6 +201,10 @@ export function DevicesPage() {
           onSubmit={(e) => {
             e.preventDefault();
             if (create.isPending) return;
+            if (macInvalid) {
+              toast.error(macMessage);
+              return;
+            }
             create.mutate();
           }}
         >
@@ -205,6 +233,8 @@ export function DevicesPage() {
             value={mac}
             onChange={(e) => setMac(e.target.value)}
             placeholder={tr("MAC (aa:bb:…)")}
+            aria-invalid={macInvalid || undefined}
+            hint={macInvalid ? macMessage : undefined}
           />
           <SelectField
             label={tr("Provisioning profile")}

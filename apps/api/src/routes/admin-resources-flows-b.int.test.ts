@@ -424,13 +424,17 @@ describe("hold music", () => {
     return id;
   }
 
-  it("rejects class names that resolve to the MOH root or the config directory", async () => {
-    for (const name of [".", ".."]) {
-      const res = await req("POST", "/api/v1/admin/moh", { name });
-      expect(res.statusCode).toBe(400);
+  it("keeps every class directory inside the MOH root, whatever the class is called", () => {
+    for (const name of [".", "..", "../../etc", "ok-name"]) {
+      expect(isMohClassDir(mohClassDir(name))).toBe(true);
     }
-    expect(isMohClassDir(mohClassDir("ok-name"))).toBe(true);
-    expect(isMohClassDir(mohClassDir(".."))).toBe(false);
+    const root = path.dirname(mohClassDir("ok-name"));
+    expect(isMohClassDir(root)).toBe(false);
+    expect(isMohClassDir(path.join(root, ".."))).toBe(false);
+    expect(isMohClassDir(path.join(root, "..", "elsewhere"))).toBe(false);
+    expect(isMohClassDir("relative/dir")).toBe(false);
+    // Two leading dots are only a name here, not a step up.
+    expect(isMohClassDir(path.join(root, "..intro"))).toBe(true);
   });
 
   it("rejects a duplicate name case-insensitively", async () => {
@@ -996,7 +1000,16 @@ describe("holidays", () => {
 
 describe("flow export / import", () => {
   it("exports a flow, 404s unknown flows, and import validates the graph", async () => {
-    const [f] = await db.insert(flows).values({ name: "Exp", draftJson: emptyFlow() }).returning();
+    // A start node alone is not importable: the call has to lead somewhere.
+    const draft = {
+      ...emptyFlow(),
+      nodes: [
+        { id: "start", type: "start", position: { x: 0, y: 0 }, data: {} },
+        { id: "end", type: "hangup", position: { x: 0, y: 100 }, data: {} },
+      ],
+      edges: [{ id: "e1", source: "start", target: "end" }],
+    };
+    const [f] = await db.insert(flows).values({ name: "Exp", draftJson: draft }).returning();
     ids.flows.push(f.id);
     expect((await req("GET", `/api/v1/admin/flows/${UNKNOWN}/export`)).statusCode).toBe(404);
     const exp = await req("GET", `/api/v1/admin/flows/${f.id}/export`);

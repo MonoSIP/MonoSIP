@@ -69,7 +69,10 @@ vi.mock("../../lib/api", () => ({
     delete: vi.fn(async () => ({})),
   },
 }));
-vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (k: string) => k }) }));
+const { lang } = vi.hoisted(() => ({ lang: { current: "en" } }));
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({ t: (k: string) => k, i18n: { language: lang.current } }),
+}));
 vi.mock("sonner", () => ({
   toast: {
     success: (...a: unknown[]) => toastSuccess(...a),
@@ -112,6 +115,7 @@ function renderPage(entry = "/") {
 beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
+  lang.current = "en";
   setPhone();
   seed();
 });
@@ -133,6 +137,23 @@ describe("PhonePage media banner", () => {
     renderPage();
     expect(await screen.findByText("No public media IP")).toBeInTheDocument();
     expect(screen.queryByText("trunk warn")).not.toBeInTheDocument();
+  });
+
+  it("shows the warning in Turkish when the interface is Turkish", async () => {
+    lang.current = "tr-TR";
+    seed({ warnings: [{ code: "rtp_udp_ports", en: "Publish UDP ports", tr: "UDP portlarını açın" }] });
+    renderPage();
+    expect(await screen.findByText("UDP portlarını açın")).toBeInTheDocument();
+    expect(screen.queryByText("Publish UDP ports")).not.toBeInTheDocument();
+  });
+
+  it("colours the banner from theme variables so it stays readable in both themes", async () => {
+    setPhone({ noRtp: true });
+    renderPage();
+    const banner = await screen.findByRole("status");
+    // Fixed amber shades and Tailwind dark: variants do not follow the html.light switch.
+    expect(banner.className).not.toMatch(/dark:|text-amber/);
+    expect(banner.className).toContain("text-[var(--text)]");
   });
 
   it("shows no banner when media is healthy", async () => {
@@ -163,7 +184,7 @@ describe("PhonePage status bar", () => {
     renderPage();
     expect(await screen.findByText("105")).toBeInTheDocument();
     // dnd from the server lights the chip.
-    expect(await screen.findByText("DND")).toBeInTheDocument();
+    expect(await screen.findByText("portal.dndShort")).toBeInTheDocument();
   });
 });
 
@@ -188,7 +209,7 @@ describe("PhonePage idle dialing", () => {
   it("deletes the last digit with backspace", async () => {
     renderPage("/?dial=200");
     const input = await screen.findByLabelText("portal.enterNumber");
-    await userEvent.click(screen.getByRole("button", { name: "Backspace" }));
+    await userEvent.click(screen.getByRole("button", { name: "portal.backspace" }));
     expect(input).toHaveValue("20");
   });
 
@@ -242,6 +263,20 @@ describe("PhonePage idle dialing", () => {
     const input = await screen.findByLabelText("portal.enterNumber");
     fireEvent.keyDown(window, { key: "x" });
     expect(input).toHaveValue("");
+  });
+
+  it("keeps only dial characters when a formatted number is pasted or typed", async () => {
+    renderPage();
+    const input = await screen.findByLabelText("portal.enterNumber");
+    fireEvent.change(input, { target: { value: "+90 (532) 111-22 33" } });
+    expect(input).toHaveValue("+905321112233");
+    fireEvent.change(input, { target: { value: "*72#abc" } });
+    expect(input).toHaveValue("*72#");
+  });
+
+  it("strips formatting from a number handed over in the address", async () => {
+    renderPage(`/?dial=${encodeURIComponent("0 (212) 555-01 02")}`);
+    expect(await screen.findByLabelText("portal.enterNumber")).toHaveValue("02125550102");
   });
 
   it("marks long numbers on the display", async () => {
@@ -325,9 +360,9 @@ describe("PhonePage call phases", () => {
     setPhone({ callPhase: "active", inCall: true, peer: "200" });
     renderPage();
     await userEvent.click(await screen.findByRole("button", { name: "portal.transfer" }));
-    expect(screen.getByPlaceholderText("Transfer to extension…")).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Close" }));
-    expect(screen.queryByPlaceholderText("Transfer to extension…")).not.toBeInTheDocument();
+    expect(screen.getByPlaceholderText("portal.xferPlaceholder")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "portal.xferClose" }));
+    expect(screen.queryByPlaceholderText("portal.xferPlaceholder")).not.toBeInTheDocument();
   });
 
   it("reports failures to complete or cancel a consult", async () => {
@@ -336,12 +371,12 @@ describe("PhonePage call phases", () => {
     setPhone({ callPhase: "active", inCall: true, peer: "200" });
     renderPage();
     await userEvent.click(await screen.findByRole("button", { name: "portal.transfer" }));
-    await userEvent.click(screen.getByRole("button", { name: "Complete" }));
+    await userEvent.click(screen.getByRole("button", { name: "portal.xferComplete" }));
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("complete failed"));
-    await userEvent.click(screen.getByRole("button", { name: "Cancel consult" }));
+    await userEvent.click(screen.getByRole("button", { name: "portal.xferCancelConsult" }));
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("cancel failed"));
     // Panel stays open after both failures.
-    expect(screen.getByPlaceholderText("Transfer to extension…")).toBeInTheDocument();
+    expect(screen.getByPlaceholderText("portal.xferPlaceholder")).toBeInTheDocument();
   });
 
   it("does not dial on Enter during a call", async () => {

@@ -5,6 +5,7 @@ import { ChevronDown, ChevronRight, Download, Filter, History, Play } from "luci
 import { api } from "../../lib/api";
 import { Button, IconBtn, IconLink, PageHeader, Pagination, SectionCard, SelectField, TextField } from "../../components/ui";
 import { tr } from "../../i18n";
+import { LoadError } from "../../components/feedback";
 import { nodeTitle } from "./flow/nodeMeta";
 import { fmtDateTime, fmtTime, pbxLocalToIso } from "../../lib/datetime";
 import { pagerLabels, type Paged } from "../../lib/pager";
@@ -73,10 +74,16 @@ export function CdrPage() {
   pageQs.set("page", String(page));
   pageQs.set("pageSize", String(pageSize));
 
+  // Both values come from datetime-local inputs, which sort as plain text.
+  const rangeInvalid = !!from && !!to && from > to;
+  const filtered = !!(from || to || caller || disposition);
+
   const list = useQuery({
     queryKey: ["cdr", pageQs.toString()],
     queryFn: () => api.get<Paged<CdrRow>>(`/api/v1/admin/cdr?${pageQs.toString()}`),
     placeholderData: (prev) => prev,
+    // A reversed range matches nothing; asking for it would only show a misleading empty list.
+    enabled: !rangeInvalid,
   });
   const rows = list.data?.items ?? [];
   const total = list.data?.total ?? 0;
@@ -118,7 +125,7 @@ export function CdrPage() {
           className="toolbar"
           onSubmit={(e) => {
             e.preventDefault();
-            void list.refetch();
+            if (!rangeInvalid) void list.refetch();
           }}
         >
           <TextField label={tr("From")} type="datetime-local" value={from} onChange={(e) => filterChange(setFrom)(e.target.value)} />
@@ -145,8 +152,16 @@ export function CdrPage() {
             {tr("Filter")}
           </Button>
         </form>
+        {rangeInvalid ? (
+          <p role="alert" className="mt-2 text-sm text-[var(--danger,#dc2626)]">
+            {tr("The From date must be before the To date.")}
+          </p>
+        ) : null}
       </SectionCard>
       <SectionCard title={tr("Call log")} icon={History} tone="blue" flush>
+        {list.isError ? (
+          <LoadError onRetry={() => void list.refetch()} />
+        ) : (
         <table className="table">
           <thead>
             <tr>
@@ -167,7 +182,9 @@ export function CdrPage() {
             {rows.length === 0 ? (
               <tr>
                 <td colSpan={11} className="text-[var(--text-muted)]">
-                  {tr("No call records yet. Dial 900 from softphone to create one.")}
+                  {filtered
+                    ? tr("No call matches the filter.")
+                    : tr("No call records yet. Dial 900 from softphone to create one.")}
                 </td>
               </tr>
             ) : (
@@ -245,6 +262,8 @@ export function CdrPage() {
                               <div className="cdr-detail-title">{tr("Call timeline")}</div>
                               {timeline.isLoading ? (
                                 <p className="text-sm text-[var(--text-muted)]">{t("common.loading")}</p>
+                              ) : timeline.isError ? (
+                                <LoadError onRetry={() => void timeline.refetch()} />
                               ) : (timeline.data?.events ?? []).length === 0 ? (
                                 <p className="text-sm text-[var(--text-muted)]">{tr("No IVR/flow events for this call.")}</p>
                               ) : (
@@ -272,7 +291,8 @@ export function CdrPage() {
             )}
           </tbody>
         </table>
-        {total > 0 ? (
+        )}
+        {total > 0 && !list.isError ? (
           <Pagination
             page={page}
             pageSize={pageSize}

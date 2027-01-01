@@ -1,6 +1,8 @@
+import { cdrSetTrunk } from "../lib/cdr-trunk.js";
 import type { FastifyInstance } from "fastify";
 import path from "node:path";
-import { and, desc, eq, gte, inArray, like, lte, or, sql } from "drizzle-orm";
+import { and, desc, eq, getTableColumns, gte, inArray, isNotNull, like, lte, or, sql, type SQL } from "drizzle-orm";
+import type { PgColumn, PgTable } from "drizzle-orm/pg-core";
 import {
   BlacklistSchema,
   InboundRouteSchema,
@@ -12,9 +14,13 @@ import {
   TrunkCreateSchema,
   WebhookSchema,
   emptyFlow,
+  MohClassNameSchema,
   FlowCreateSchema,
   FlowUpdateSchema,
   FlowJsonSchema,
+  freeText,
+  isIpOrCidr,
+  lineText,
 } from "@monosip/shared";
 import { z } from "zod";
 import { db } from "../db/client.js";
@@ -46,7 +52,10 @@ import {
   apiKeys,
   auditLog,
   extensions,
+  extensionForwarding,
   secrets,
+  spendLimits,
+  webWidgets,
 } from "../db/schema.js";
 import { requireAdmin } from "../lib/auth.js";
 import { asteriskLogRoutes } from "./asterisk-log.js";
@@ -55,12 +64,26 @@ import { writeAudit } from "../lib/audit.js";
 import { decrypt, encrypt, hashToken, randomSecret } from "../lib/crypto.js";
 import { ensureProvisionSecret, verifyProvisionSecret } from "../lib/provisioning.js";
 import { tryReloadAsterisk } from "../asterisk/config-writer.js";
-import { validateFlow, simulateFlow } from "../asterisk/flow-engine.js";
+import { mohSectionName } from "../lib/moh-class.js";
+import { validateStoredFlow, simulateFlow } from "../asterisk/flow-engine.js";
 import { ari } from "../asterisk/ari.js";
 import { config } from "../config.js";
 import { dispatchWebhooks } from "../lib/webhooks.js";
 import { csvCell } from "../lib/csv.js";
+import { audioErrorForClient } from "../lib/moh-audio.js";
+import { Readable } from "node:stream";
 import { dialNumberConflict, onlyGiven } from "./admin-extensions.js";
+import {
+  describeReferences,
+  destinationError,
+  findReferences,
+  missingIds,
+  objectExists,
+  type RefTargetType,
+} from "../lib/object-refs.js";
+import { isPathInside } from "../lib/path-inside.js";
+import { sendFileWithRange } from "../lib/range-stream.js";
+import type { FastifyReply, FastifyRequest } from "fastify";
 
 async function admin(req: Parameters<typeof requireAdmin>[0], reply: Parameters<typeof requireAdmin>[1]) {
   return requireAdmin(req, reply);
@@ -88,6 +111,11 @@ function promptSoundsDir(): string {
   return path.resolve(config.asterisk.configDir, "sounds", "monosip");
 }
 
+/** A relative path that stays under its base: only ".." or "../…" climbs out, "..name" does not. */
+function isBelow(rel: string): boolean {
+  return rel !== "" && rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
+}
+
 /**
  * A prompt's file must live in the prompt sounds directory. The path is stored
  * per row and later streamed and unlinked, so an arbitrary path would let the
@@ -95,17 +123,17 @@ function promptSoundsDir(): string {
  */
 export function isPromptFilePath(filePath: string): boolean {
   const rel = path.relative(promptSoundsDir(), path.resolve(filePath));
-  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+  return isBelow(rel);
 }
 
 /**
- * A hold-music class directory must sit inside the MOH root. mohClassDir keeps
- * "." and ".." as they are, which would point at the MOH root or the whole
- * Asterisk config directory (and deleting the class removes its directory).
+ * A hold-music class directory must sit inside the MOH root. deleting a class
+ * removes its directory, so anything else could take the MOH root or the whole
+ * Asterisk config directory with it.
  */
 export function isMohClassDir(dir: string): boolean {
   const rel = path.relative(path.resolve(config.asterisk.configDir, "moh"), path.resolve(dir));
-  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+  return isBelow(rel);
 }
 
 /** Settings keys whose values are credentials: never copied into the audit log. */
@@ -145,22 +173,248 @@ function publicApiKey(row: {
   };
 }
 
+/** What an API key may be allowed to do ("*" is everything). */
+const API_KEY_PERMISSIONS = ["cdr", "originate", "recordings", "announce", "status", "*"] as const;
+
+/** An entry of a list the form sends as lines: blank ones are dropped before storing. */
+const listEntry = (ok: (value: string) => boolean, message: string) =>
+  z
+    .string()
+    .trim()
+    .max(64)
+    .refine((v) => v === "" || ok(v), message);
+
+const ApiKeyName = lineText(100, 1);
+
 const apiKeyWrite = {
-  name: z.string().optional(),
-  permissions: z.array(z.string()).optional(),
-  allowedIps: z.array(z.string()).optional(),
-  prefixes: z.array(z.string()).optional(),
+  name: ApiKeyName.optional(),
+  permissions: z.array(z.enum(API_KEY_PERMISSIONS)).optional(),
+  // An entry that is no address never matches, so the key would work from nowhere.
+  allowedIps: z
+    .array(listEntry(isIpOrCidr, "Use an IPv4 or IPv6 address, or a network such as 10.0.0.0/8"))
+    .max(200)
+    .optional(),
+  // Matching compares digits: an entry without any counts as no limit at all.
+  prefixes: z
+    .array(listEntry((v) => /^\+?[0-9][0-9 -]*$/.test(v), "Use digits, optionally starting with +"))
+    .max(200)
+    .optional(),
   callsPerMinute: z.number().int().min(1).max(10000).nullable().optional(),
   maxConcurrent: z.number().int().min(1).max(1000).nullable().optional(),
   expiresAt: z.string().datetime({ offset: true }).nullable().optional(),
 };
+
+/** A file name inside a hold-music class directory: no path, no hidden file. */
+const MohFileName = z
+  .string()
+  .max(200)
+  .regex(/^\w[\w. -]*$/, "Use a plain file name");
+
+const INBOUND_ROUTE_TAKEN = "An inbound route for this number and caller pattern already exists";
+const SCHEDULE_NAME_TAKEN = "A schedule with this name already exists";
+
+type InboundRouteKey = { did: string; callerPattern?: string | null };
+
+/** What makes two inbound routes the same rule: no caller pattern and an empty one both match every caller. */
+function inboundRouteKey(route: InboundRouteKey): string {
+  return `${route.did}\n${route.callerPattern || ""}`;
+}
+
+/** Whether a stored inbound route already answers this number and caller pattern: a second one is never reached. */
+async function inboundRouteTaken(route: InboundRouteKey): Promise<boolean> {
+  const rows = await db
+    .select({ did: inboundRoutes.did, callerPattern: inboundRoutes.callerPattern })
+    .from(inboundRoutes)
+    .where(eq(inboundRoutes.did, route.did));
+  return rows.some((r) => inboundRouteKey(r) === inboundRouteKey(route));
+}
+
+/** Names are told apart the way a person reads them: without case or outer spaces. */
+function scheduleNameKey(name: string): string {
+  return name.trim().toLowerCase();
+}
+
+/** Two schedules with one name cannot be told apart in any destination picker. */
+async function scheduleNameTaken(name: string): Promise<boolean> {
+  const rows = await db.select({ name: schedules.name }).from(schedules);
+  return rows.some((r) => scheduleNameKey(r.name) === scheduleNameKey(name));
+}
+
+/**
+ * 409 when other configuration still points at the object; returns true when
+ * the reply was sent. Deleting it anyway would leave those pointers dangling.
+ */
+async function refuseIfReferenced(reply: FastifyReply, type: RefTargetType, id: string): Promise<boolean> {
+  const refs = await findReferences(type, id);
+  if (!refs.length) return false;
+  const usedBy = describeReferences(refs);
+  await reply.code(409).send({ error: `In use by ${usedBy} — change it there first`, usedBy, references: refs });
+  return true;
+}
+
+/** First problem among destination (type, id) pairs, or null. */
+async function firstDestinationError(
+  pairs: Array<[field: string, destType: string | null | undefined, destId: string | null | undefined]>,
+): Promise<string | null> {
+  for (const [field, destType, destId] of pairs) {
+    const problem = await destinationError(field, destType, destId);
+    if (problem) return problem;
+  }
+  return null;
+}
+
+/**
+ * The (type, id) pairs of a row to check: on create all of them, on update
+ * only those the request touches, read from the row as it would be stored.
+ * An untouched pair is left alone so an old row can still be edited.
+ */
+function destinationPairs(
+  names: string[],
+  row: Record<string, unknown>,
+  given?: Record<string, unknown>,
+): Array<[string, string | null | undefined, string | null | undefined]> {
+  return names
+    .filter((n) => !given || `${n}DestType` in given || `${n}DestId` in given)
+    .map((n) => [
+      `${n} destination`,
+      row[`${n}DestType`] as string | null | undefined,
+      row[`${n}DestId`] as string | null | undefined,
+    ]);
+}
+
+/** Why a member list cannot be stored (unknown or repeated extension), or null. */
+async function memberListError(extensionIds: string[]): Promise<string | null> {
+  const repeated = extensionIds.find((id, i) => extensionIds.indexOf(id) !== i);
+  if (repeated) return `Extension ${repeated} is listed more than once`;
+  const missing = await missingIds("extension", extensionIds);
+  return missing.length ? `Unknown extension: ${missing.join(", ")}` : null;
+}
+
+/** A queue's schedule and hold music must exist when set. */
+async function queueLinkError(q: { scheduleId?: string | null; mohId?: string | null }): Promise<string | null> {
+  if (q.scheduleId && !(await objectExists("schedule", q.scheduleId))) return `Schedule “${q.scheduleId}” does not exist`;
+  if (q.mohId && !(await objectExists("moh", q.mohId))) return `Hold music “${q.mohId}” does not exist`;
+  return null;
+}
+
+const QUEUE_DESTINATIONS = ["timeout", "full", "joinempty"];
+const SCHEDULE_DESTINATIONS = ["open", "lunch", "closed", "holiday"];
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/** Swap a queue's member list inside the caller's transaction. */
+async function replaceQueueMembers(
+  tx: Tx,
+  queueId: string,
+  members: Array<{ extensionId: string; penalty: number; paused: boolean }>,
+): Promise<void> {
+  await tx.delete(queueMembers).where(eq(queueMembers.queueId, queueId));
+  if (!members.length) return;
+  await tx.insert(queueMembers).values(
+    members.map((m) => ({ queueId, extensionId: m.extensionId, penalty: m.penalty, paused: m.paused })),
+  );
+}
+
+const BACKUP_FORMAT = "monosip-backup-v2";
+
+/**
+ * Every configuration table of a backup, parents before what refers to them
+ * (the restore writes them in this order). `childOf`: rows that exist only as
+ * part of a parent and are replaced together with it.
+ */
+const BACKUP_PARTS: Array<{ key: string; table: PgTable; childOf?: { key: string; column: string } }> = [
+  { key: "settings", table: settings },
+  { key: "trunks", table: trunks },
+  { key: "extensions", table: extensions },
+  { key: "extensionForwarding", table: extensionForwarding, childOf: { key: "extensions", column: "extensionId" } },
+  { key: "devices", table: devices },
+  { key: "spendLimits", table: spendLimits },
+  { key: "mohClasses", table: mohClasses },
+  { key: "prompts", table: prompts },
+  { key: "secrets", table: secrets },
+  { key: "schedules", table: schedules },
+  { key: "scheduleRanges", table: scheduleRanges, childOf: { key: "schedules", column: "scheduleId" } },
+  { key: "holidays", table: holidays },
+  { key: "flows", table: flows },
+  { key: "flowVersions", table: flowVersions },
+  { key: "ringGroups", table: ringGroups },
+  { key: "ringGroupMembers", table: ringGroupMembers, childOf: { key: "ringGroups", column: "ringGroupId" } },
+  { key: "queues", table: queues },
+  { key: "queueMembers", table: queueMembers, childOf: { key: "queues", column: "queueId" } },
+  { key: "inboundRoutes", table: inboundRoutes },
+  { key: "outboundRoutes", table: outboundRoutes },
+  { key: "blacklist", table: blacklist },
+  { key: "webhooks", table: webhooks },
+  { key: "apiKeys", table: apiKeys },
+  { key: "widgets", table: webWidgets },
+];
+
+/** A backup row as the table takes it: known columns only, timestamps as dates again. */
+function backupRow(columns: Record<string, PgColumn>, raw: Record<string, unknown>): Record<string, unknown> {
+  const row: Record<string, unknown> = {};
+  for (const [key, column] of Object.entries(columns)) {
+    const value = raw[key];
+    if (value === undefined) continue;
+    row[key] = column.dataType === "date" && typeof value === "string" ? new Date(value) : value;
+  }
+  return row;
+}
+
+/** YYYY-MM-DD that is a day on the calendar (2031-02-30 is not). */
+const CalendarDate = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/)
+  .refine((v) => {
+    const d = new Date(`${v}T00:00:00Z`);
+    return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v;
+  }, "Not a calendar date");
+
+type UploadedFile = { filename: string; mimetype: string; fields: unknown };
+
+/**
+ * Read the one uploaded file of a multipart request. `"missing"` when there is
+ * none (or the body is not multipart), `"too_large"` when it exceeds the
+ * limit: the parser cuts the stream at the limit without an error when a
+ * network read ends exactly there, and the cut-off audio used to be stored.
+ */
+async function readUpload(
+  req: FastifyRequest,
+  limitBytes: number,
+): Promise<{ file: UploadedFile; buf: Buffer } | "missing" | "too_large"> {
+  const file = await req.file({ limits: { fileSize: limitBytes }, throwFileSizeLimit: false }).catch(() => null);
+  if (!file) return "missing";
+  const buf = await file.toBuffer();
+  if (file.file.truncated) return "too_large";
+  return { file, buf };
+}
+
+/** Directories a call recording may be reported from (spool and data volume are one). */
+function recordingRoots(): string[] {
+  return [config.recordingsDir, "/data/recordings", "/var/spool/asterisk/recording"];
+}
+
+/** Directories a mailbox recording may be reported from (current and pre-volume path). */
+async function voicemailRoots(): Promise<string[]> {
+  const { voicemailDir } = await import("../lib/voicemail-inbox.js");
+  return [voicemailDir(), "/var/lib/asterisk/monosip/voicemail"];
+}
+
+/** Twelve hex digits as aa:bb:cc:dd:ee:ff; null for a blank value, false when it is no MAC. */
+export function normalizeMac(raw: string | null | undefined): string | null | false {
+  const value = (raw ?? "").trim();
+  if (!value) return null;
+  const hex = value.replace(/[\s:.-]/g, "").toLowerCase();
+  if (!/^[0-9a-f]{12}$/.test(hex)) return false;
+  return hex.match(/../g)!.join(":");
+}
 
 export async function adminResourceRoutes(app: FastifyInstance) {
   asteriskLogRoutes(app);
   // Trunks
   app.get("/api/v1/admin/trunks", async (req, reply) => {
     if (!(await admin(req, reply))) return;
-    return db.select().from(trunks);
+    // The provider password never leaves the server, not even encrypted.
+    return (await db.select().from(trunks)).map(({ secretEnc: _secretEnc, ...row }) => row);
   });
 
   app.post("/api/v1/admin/trunks", async (req, reply) => {
@@ -220,6 +474,8 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   app.delete("/api/v1/admin/trunks/:id", async (req, reply) => {
     if (!(await admin(req, reply))) return;
     const { id } = req.params as { id: string };
+    if (!(await objectExists("trunk", id))) return reply.code(404).send({ error: "Not found" });
+    if (await refuseIfReferenced(reply, "trunk", id)) return;
     await db.delete(trunks).where(eq(trunks.id, id));
     await tryReloadAsterisk();
     return { ok: true };
@@ -259,6 +515,9 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   app.post("/api/v1/admin/routes/inbound", async (req, reply) => {
     if (!(await admin(req, reply))) return;
     const body = InboundRouteSchema.parse(req.body);
+    const problem = await destinationError("destination", body.destType, body.destId);
+    if (problem) return reply.code(400).send({ error: problem });
+    if (await inboundRouteTaken(body)) return reply.code(409).send({ error: INBOUND_ROUTE_TAKEN });
     const [row] = await db.insert(inboundRoutes).values(body).returning();
     await tryReloadAsterisk();
     return row;
@@ -272,6 +531,8 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   app.post("/api/v1/admin/routes/outbound", async (req, reply) => {
     if (!(await admin(req, reply))) return;
     const body = OutboundRouteSchema.parse(req.body);
+    const unknownTrunks = await missingIds("trunk", body.trunkIds);
+    if (unknownTrunks.length) return reply.code(400).send({ error: `Unknown trunk: ${unknownTrunks.join(", ")}` });
     const [row] = await db.insert(outboundRoutes).values(body).returning();
     await tryReloadAsterisk();
     return row;
@@ -283,6 +544,22 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     if (kind === "inbound") {
       const body = onlyGiven(InboundRouteSchema.partial().parse(req.body), req.body);
       if (!Object.keys(body).length) return reply.code(400).send({ error: "No fields to update" });
+      const touchesDest = body.destType !== undefined || body.destId !== undefined;
+      const touchesKey = body.did !== undefined || body.callerPattern !== undefined;
+      if (touchesDest || touchesKey) {
+        const [current] = await db.select().from(inboundRoutes).where(eq(inboundRoutes.id, id));
+        if (!current) return reply.code(404).send({ error: "Not found" });
+        const next = { ...current, ...body };
+        if (touchesDest) {
+          const problem = await destinationError("destination", next.destType, next.destId);
+          if (problem) return reply.code(400).send({ error: problem });
+        }
+        // Only a route that moves to another number or pattern can collide; one
+        // saved with its own (even if an older version stored a twin) stays editable.
+        if (inboundRouteKey(next) !== inboundRouteKey(current) && (await inboundRouteTaken(next))) {
+          return reply.code(409).send({ error: INBOUND_ROUTE_TAKEN });
+        }
+      }
       const [row] = await db.update(inboundRoutes).set(body).where(eq(inboundRoutes.id, id)).returning();
       if (!row) return reply.code(404).send({ error: "Not found" });
       await tryReloadAsterisk();
@@ -291,6 +568,8 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     if (kind === "outbound") {
       const body = onlyGiven(OutboundRouteSchema.partial().parse(req.body), req.body);
       if (!Object.keys(body).length) return reply.code(400).send({ error: "No fields to update" });
+      const unknownTrunks = await missingIds("trunk", body.trunkIds ?? []);
+      if (unknownTrunks.length) return reply.code(400).send({ error: `Unknown trunk: ${unknownTrunks.join(", ")}` });
       const [row] = await db.update(outboundRoutes).set(body).where(eq(outboundRoutes.id, id)).returning();
       if (!row) return reply.code(404).send({ error: "Not found" });
       await tryReloadAsterisk();
@@ -302,9 +581,12 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   app.delete("/api/v1/admin/routes/:kind/:id", async (req, reply) => {
     if (!(await admin(req, reply))) return;
     const { kind, id } = req.params as { kind: string; id: string };
-    if (kind === "inbound") await db.delete(inboundRoutes).where(eq(inboundRoutes.id, id));
-    else if (kind === "outbound") await db.delete(outboundRoutes).where(eq(outboundRoutes.id, id));
-    else return reply.code(400).send({ error: "kind must be inbound or outbound" });
+    if (kind !== "inbound" && kind !== "outbound") {
+      return reply.code(400).send({ error: "kind must be inbound or outbound" });
+    }
+    const table = kind === "inbound" ? inboundRoutes : outboundRoutes;
+    const [gone] = await db.delete(table).where(eq(table.id, id)).returning({ id: table.id });
+    if (!gone) return reply.code(404).send({ error: "Not found" });
     await tryReloadAsterisk();
     return { ok: true };
   });
@@ -318,6 +600,14 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   app.post("/api/v1/admin/blacklist", async (req, reply) => {
     if (!(await admin(req, reply))) return;
     const body = BlacklistSchema.parse(req.body);
+    const twins = await db
+      .select({ id: blacklist.id })
+      .from(blacklist)
+      .where(and(eq(blacklist.pattern, body.pattern), eq(blacklist.direction, body.direction)))
+      .limit(1);
+    if (twins.length) {
+      return reply.code(409).send({ error: "This number is already on the blacklist for this direction" });
+    }
     const [row] = await db.insert(blacklist).values(body).returning();
     return row;
   });
@@ -325,7 +615,8 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   app.delete("/api/v1/admin/blacklist/:id", async (req, reply) => {
     if (!(await admin(req, reply))) return;
     const { id } = req.params as { id: string };
-    await db.delete(blacklist).where(eq(blacklist.id, id));
+    const [gone] = await db.delete(blacklist).where(eq(blacklist.id, id)).returning({ id: blacklist.id });
+    if (!gone) return reply.code(404).send({ error: "Not found" });
     return { ok: true };
   });
 
@@ -345,26 +636,34 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     const body = RingGroupSchema.parse(req.body);
     const clash = await dialNumberConflict(body.number);
     if (clash) return reply.code(409).send({ error: clash });
-    const [row] = await db
-      .insert(ringGroups)
-      .values({
-        name: body.name,
-        number: body.number,
-        strategy: body.strategy,
-        ringSeconds: body.ringSeconds,
-        unansweredDestType: body.unansweredDestType,
-        unansweredDestId: body.unansweredDestId,
-      })
-      .returning();
-    if (body.memberIds.length) {
-      await db.insert(ringGroupMembers).values(
-        body.memberIds.map((extensionId, i) => ({
-          ringGroupId: row.id,
-          extensionId,
-          sortOrder: i,
-        })),
-      );
-    }
+    const problem =
+      (await memberListError(body.memberIds)) ??
+      (await firstDestinationError(destinationPairs(["unanswered"], body)));
+    if (problem) return reply.code(400).send({ error: problem });
+    // Group and members together: a failed member insert must not leave a group behind.
+    const row = await db.transaction(async (tx) => {
+      const [created] = await tx
+        .insert(ringGroups)
+        .values({
+          name: body.name,
+          number: body.number,
+          strategy: body.strategy,
+          ringSeconds: body.ringSeconds,
+          unansweredDestType: body.unansweredDestType,
+          unansweredDestId: body.unansweredDestId,
+        })
+        .returning();
+      if (body.memberIds.length) {
+        await tx.insert(ringGroupMembers).values(
+          body.memberIds.map((extensionId, i) => ({
+            ringGroupId: created.id,
+            extensionId,
+            sortOrder: i,
+          })),
+        );
+      }
+      return created;
+    });
     await tryReloadAsterisk();
     return row;
   });
@@ -378,23 +677,32 @@ export async function adminResourceRoutes(app: FastifyInstance) {
       const clash = await dialNumberConflict(rest.number, { kind: "ring_group", id });
       if (clash) return reply.code(409).send({ error: clash });
     }
-    // A members-only PATCH leaves `rest` empty, and drizzle throws
-    // "No values to set" on an empty .set().
-    if (Object.keys(rest).length) {
-      await db.update(ringGroups).set(rest).where(eq(ringGroups.id, id));
-    }
-    if (memberIds) {
-      await db.delete(ringGroupMembers).where(eq(ringGroupMembers.ringGroupId, id));
-      if (memberIds.length) {
-        await db.insert(ringGroupMembers).values(
-          memberIds.map((extensionId, i) => ({
-            ringGroupId: id,
-            extensionId,
-            sortOrder: i,
-          })),
-        );
+    const [current] = await db.select().from(ringGroups).where(eq(ringGroups.id, id));
+    if (!current) return reply.code(404).send({ error: "Not found" });
+    const problem =
+      (await memberListError(memberIds ?? [])) ??
+      (await firstDestinationError(destinationPairs(["unanswered"], { ...current, ...rest }, rest)));
+    if (problem) return reply.code(400).send({ error: problem });
+    // One transaction: the old members are only dropped when the new list is stored.
+    await db.transaction(async (tx) => {
+      // A members-only PATCH leaves `rest` empty, and drizzle throws
+      // "No values to set" on an empty .set().
+      if (Object.keys(rest).length) {
+        await tx.update(ringGroups).set(rest).where(eq(ringGroups.id, id));
       }
-    }
+      if (memberIds) {
+        await tx.delete(ringGroupMembers).where(eq(ringGroupMembers.ringGroupId, id));
+        if (memberIds.length) {
+          await tx.insert(ringGroupMembers).values(
+            memberIds.map((extensionId, i) => ({
+              ringGroupId: id,
+              extensionId,
+              sortOrder: i,
+            })),
+          );
+        }
+      }
+    });
     await tryReloadAsterisk();
     return { ok: true };
   });
@@ -402,6 +710,8 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   app.delete("/api/v1/admin/ring-groups/:id", async (req, reply) => {
     if (!(await admin(req, reply))) return;
     const { id } = req.params as { id: string };
+    if (!(await objectExists("ring_group", id))) return reply.code(404).send({ error: "Not found" });
+    if (await refuseIfReferenced(reply, "ring_group", id)) return;
     await db.delete(ringGroups).where(eq(ringGroups.id, id));
     await tryReloadAsterisk();
     return { ok: true };
@@ -424,17 +734,17 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     const { members, ...rest } = body;
     const clash = await dialNumberConflict(rest.number);
     if (clash) return reply.code(409).send({ error: clash });
-    const [row] = await db.insert(queues).values(rest).returning();
-    if (members.length) {
-      await db.insert(queueMembers).values(
-        members.map((m) => ({
-          queueId: row.id,
-          extensionId: m.extensionId,
-          penalty: m.penalty,
-          paused: m.paused,
-        })),
-      );
-    }
+    const problem =
+      (await memberListError(members.map((m) => m.extensionId))) ??
+      (await queueLinkError(rest)) ??
+      (await firstDestinationError(destinationPairs(QUEUE_DESTINATIONS, rest)));
+    if (problem) return reply.code(400).send({ error: problem });
+    // Queue and members together: a failed member insert must not leave a queue behind.
+    const row = await db.transaction(async (tx) => {
+      const [created] = await tx.insert(queues).values(rest).returning();
+      await replaceQueueMembers(tx, created.id, members);
+      return created;
+    });
     await tryReloadAsterisk();
     return row;
   });
@@ -448,24 +758,22 @@ export async function adminResourceRoutes(app: FastifyInstance) {
       const clash = await dialNumberConflict(rest.number, { kind: "queue", id });
       if (clash) return reply.code(409).send({ error: clash });
     }
-    // A members-only PATCH leaves `rest` empty, and drizzle throws
-    // "No values to set" on an empty .set().
-    if (Object.keys(rest).length) {
-      await db.update(queues).set(rest).where(eq(queues.id, id));
-    }
-    if (members) {
-      await db.delete(queueMembers).where(eq(queueMembers.queueId, id));
-      if (members.length) {
-        await db.insert(queueMembers).values(
-          members.map((m) => ({
-            queueId: id,
-            extensionId: m.extensionId,
-            penalty: m.penalty,
-            paused: m.paused,
-          })),
-        );
+    const [current] = await db.select().from(queues).where(eq(queues.id, id));
+    if (!current) return reply.code(404).send({ error: "Not found" });
+    const problem =
+      (await memberListError((members ?? []).map((m) => m.extensionId))) ??
+      (await queueLinkError(rest)) ??
+      (await firstDestinationError(destinationPairs(QUEUE_DESTINATIONS, { ...current, ...rest }, rest)));
+    if (problem) return reply.code(400).send({ error: problem });
+    // One transaction: the old members are only dropped when the new list is stored.
+    await db.transaction(async (tx) => {
+      // A members-only PATCH leaves `rest` empty, and drizzle throws
+      // "No values to set" on an empty .set().
+      if (Object.keys(rest).length) {
+        await tx.update(queues).set(rest).where(eq(queues.id, id));
       }
-    }
+      if (members) await replaceQueueMembers(tx, id, members);
+    });
     await tryReloadAsterisk();
     return { ok: true };
   });
@@ -473,6 +781,8 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   app.delete("/api/v1/admin/queues/:id", async (req, reply) => {
     if (!(await admin(req, reply))) return;
     const { id } = req.params as { id: string };
+    if (!(await objectExists("queue", id))) return reply.code(404).send({ error: "Not found" });
+    if (await refuseIfReferenced(reply, "queue", id)) return;
     await db.delete(queues).where(eq(queues.id, id));
     await tryReloadAsterisk();
     return { ok: true };
@@ -489,20 +799,13 @@ export async function adminResourceRoutes(app: FastifyInstance) {
       }),
     );
     const raw = req.body;
-    const members = Array.isArray(raw)
-      ? MemberList.parse(raw)
-      : MemberList.parse((raw as { members?: unknown })?.members ?? []);
-    await db.delete(queueMembers).where(eq(queueMembers.queueId, id));
-    if (members.length) {
-      await db.insert(queueMembers).values(
-        members.map((m) => ({
-          queueId: id,
-          extensionId: m.extensionId,
-          penalty: m.penalty,
-          paused: m.paused,
-        })),
-      );
-    }
+    // Either the list itself or { members: [...] }. Anything else is a mistake,
+    // not a request to empty the queue.
+    const members = MemberList.parse(Array.isArray(raw) ? raw : (raw as { members?: unknown } | null)?.members);
+    if (!(await objectExists("queue", id))) return reply.code(404).send({ error: "Not found" });
+    const problem = await memberListError(members.map((m) => m.extensionId));
+    if (problem) return reply.code(400).send({ error: problem });
+    await db.transaction((tx) => replaceQueueMembers(tx, id, members));
     await tryReloadAsterisk();
     return { ok: true, count: members.length };
   });
@@ -510,11 +813,14 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   app.post("/api/v1/admin/queues/:id/members/:ext/pause", async (req, reply) => {
     if (!(await admin(req, reply))) return;
     const { id, ext } = req.params as { id: string; ext: string };
-    const body = z.object({ paused: z.boolean(), reason: z.string().optional() }).parse(req.body);
-    await db
+    const body = z.object({ paused: z.boolean(), reason: z.string().max(100).optional() }).parse(req.body);
+    const [member] = await db
       .update(queueMembers)
-      .set({ paused: body.paused, pauseReason: body.reason })
-      .where(and(eq(queueMembers.queueId, id), eq(queueMembers.extensionId, ext)));
+      // A reason belongs to one pause: unpausing (or pausing without one) clears it.
+      .set({ paused: body.paused, pauseReason: body.paused ? (body.reason ?? null) : null })
+      .where(and(eq(queueMembers.queueId, id), eq(queueMembers.extensionId, ext)))
+      .returning({ id: queueMembers.id });
+    if (!member) return reply.code(404).send({ error: "Not found" });
     await tryReloadAsterisk();
     return { ok: true };
   });
@@ -534,28 +840,33 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     if (!(await admin(req, reply))) return;
     const body = ScheduleSchema.parse(req.body);
     const { ranges, overrideUntil, ...rest } = body;
+    const problem = await firstDestinationError(destinationPairs(SCHEDULE_DESTINATIONS, rest));
+    if (problem) return reply.code(400).send({ error: problem });
+    if (await scheduleNameTaken(rest.name)) return reply.code(409).send({ error: SCHEDULE_NAME_TAKEN });
     const { systemTimezone } = await import("../lib/system-time.js");
-    const [row] = await db
-      .insert(schedules)
-      .values({
-        ...rest,
-        // Schedules run in the PBX time zone (Settings), not a per-schedule one.
-        timezone: systemTimezone(),
-        overrideUntil: overrideUntil ? new Date(overrideUntil) : null,
-      })
-      .returning();
-    if (ranges.length) {
-      await db.insert(scheduleRanges).values(
-        ranges.map((r) => ({
-          scheduleId: row.id,
-          dayOfWeek: r.dayOfWeek,
-          startTime: r.startTime,
-          endTime: r.endTime,
-          status: r.status,
-        })),
-      );
-    }
-    return row;
+    return db.transaction(async (tx) => {
+      const [row] = await tx
+        .insert(schedules)
+        .values({
+          ...rest,
+          // Schedules run in the PBX time zone (Settings), not a per-schedule one.
+          timezone: systemTimezone(),
+          overrideUntil: overrideUntil ? new Date(overrideUntil) : null,
+        })
+        .returning();
+      if (ranges.length) {
+        await tx.insert(scheduleRanges).values(
+          ranges.map((r) => ({
+            scheduleId: row.id,
+            dayOfWeek: r.dayOfWeek,
+            startTime: r.startTime,
+            endTime: r.endTime,
+            status: r.status,
+          })),
+        );
+      }
+      return row;
+    });
   });
 
   app.patch("/api/v1/admin/schedules/:id", async (req, reply) => {
@@ -569,25 +880,41 @@ export async function adminResourceRoutes(app: FastifyInstance) {
         ? { overrideUntil: overrideUntil ? new Date(overrideUntil) : null }
         : {}),
     };
-    // A ranges-only PATCH leaves nothing to set, and drizzle throws
-    // "No values to set" on an empty .set().
-    if (Object.keys(patch).length) {
-      await db.update(schedules).set(patch).where(eq(schedules.id, id));
+    const [current] = await db.select().from(schedules).where(eq(schedules.id, id));
+    if (!current) return reply.code(404).send({ error: "Not found" });
+    const problem = await firstDestinationError(
+      destinationPairs(SCHEDULE_DESTINATIONS, { ...current, ...rest }, rest),
+    );
+    if (problem) return reply.code(400).send({ error: problem });
+    // A rename only: a schedule saved under its own name stays editable.
+    if (
+      rest.name !== undefined &&
+      scheduleNameKey(rest.name) !== scheduleNameKey(current.name) &&
+      (await scheduleNameTaken(rest.name))
+    ) {
+      return reply.code(409).send({ error: SCHEDULE_NAME_TAKEN });
     }
-    if (ranges) {
-      await db.delete(scheduleRanges).where(eq(scheduleRanges.scheduleId, id));
-      if (ranges.length) {
-        await db.insert(scheduleRanges).values(
-          ranges.map((r) => ({
-            scheduleId: id,
-            dayOfWeek: r.dayOfWeek,
-            startTime: r.startTime,
-            endTime: r.endTime,
-            status: r.status,
-          })),
-        );
+    await db.transaction(async (tx) => {
+      // A ranges-only PATCH leaves nothing to set, and drizzle throws
+      // "No values to set" on an empty .set().
+      if (Object.keys(patch).length) {
+        await tx.update(schedules).set(patch).where(eq(schedules.id, id));
       }
-    }
+      if (ranges) {
+        await tx.delete(scheduleRanges).where(eq(scheduleRanges.scheduleId, id));
+        if (ranges.length) {
+          await tx.insert(scheduleRanges).values(
+            ranges.map((r) => ({
+              scheduleId: id,
+              dayOfWeek: r.dayOfWeek,
+              startTime: r.startTime,
+              endTime: r.endTime,
+              status: r.status,
+            })),
+          );
+        }
+      }
+    });
     return { ok: true };
   });
 
@@ -600,13 +927,15 @@ export async function adminResourceRoutes(app: FastifyInstance) {
         overrideUntil: z.string().datetime().nullable().optional(),
       })
       .parse(req.body);
-    await db
+    const [row] = await db
       .update(schedules)
       .set({
         overrideMode: body.overrideMode,
         overrideUntil: body.overrideUntil ? new Date(body.overrideUntil) : null,
       })
-      .where(eq(schedules.id, id));
+      .where(eq(schedules.id, id))
+      .returning({ id: schedules.id });
+    if (!row) return reply.code(404).send({ error: "Not found" });
     return { ok: true };
   });
 
@@ -620,11 +949,14 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     const body = z
       .object({
         scheduleId: z.guid().optional().nullable(),
-        date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-        name: z.string().min(1),
+        date: CalendarDate,
+        name: lineText(100, 1),
         halfDay: z.boolean().default(false),
       })
       .parse(req.body);
+    if (body.scheduleId && !(await objectExists("schedule", body.scheduleId))) {
+      return reply.code(400).send({ error: "Schedule does not exist" });
+    }
     const [row] = await db
       .insert(holidays)
       .values({
@@ -640,13 +972,16 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   app.delete("/api/v1/admin/holidays/:id", async (req, reply) => {
     if (!(await admin(req, reply))) return;
     const { id } = req.params as { id: string };
-    await db.delete(holidays).where(eq(holidays.id, id));
+    const [gone] = await db.delete(holidays).where(eq(holidays.id, id)).returning({ id: holidays.id });
+    if (!gone) return reply.code(404).send({ error: "Not found" });
     return { ok: true };
   });
 
   app.delete("/api/v1/admin/schedules/:id", async (req, reply) => {
     if (!(await admin(req, reply))) return;
     const { id } = req.params as { id: string };
+    if (!(await objectExists("schedule", id))) return reply.code(404).send({ error: "Not found" });
+    if (await refuseIfReferenced(reply, "schedule", id)) return;
     await db.delete(schedules).where(eq(schedules.id, id));
     return { ok: true };
   });
@@ -716,6 +1051,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     const { id } = req.params as { id: string };
     const [row] = await db.select().from(flows).where(eq(flows.id, id)).limit(1);
     if (!row) return reply.code(404).send({ error: "Not found" });
+    if (await refuseIfReferenced(reply, "flow", id)) return;
     await db.delete(flows).where(eq(flows.id, id));
     if (row.extensionNumber) await tryReloadAsterisk();
     return { ok: true };
@@ -747,7 +1083,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     const { id } = req.params as { id: string };
     const [row] = await db.select().from(flows).where(eq(flows.id, id));
     if (!row) return reply.code(404).send({ error: "Not found" });
-    const errors = validateFlow(row.draftJson as never);
+    const errors = await validateStoredFlow(row.draftJson as never, id);
     return { ok: errors.length === 0, errors };
   });
 
@@ -757,7 +1093,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     const { id } = req.params as { id: string };
     const [row] = await db.select().from(flows).where(eq(flows.id, id));
     if (!row) return reply.code(404).send({ error: "Not found" });
-    const errors = validateFlow(row.draftJson as never);
+    const errors = await validateStoredFlow(row.draftJson as never, id);
     if (errors.length) return reply.code(400).send({ errors });
     const versions = await db
       .select()
@@ -791,7 +1127,8 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   });
 
   app.post("/api/v1/admin/flows/:id/rollback", async (req, reply) => {
-    if (!(await admin(req, reply))) return;
+    const actor = await admin(req, reply);
+    if (!actor) return;
     const { id } = req.params as { id: string };
     const body = z.object({ versionId: z.guid() }).parse(req.body);
     const [ver] = await db
@@ -805,6 +1142,14 @@ export async function adminResourceRoutes(app: FastifyInstance) {
       .update(flows)
       .set({ draftJson: ver.json, publishedVersionId: ver.id, updatedAt: new Date() })
       .where(eq(flows.id, id));
+    await writeAudit({
+      actor: actor as never,
+      action: "flow.rollback",
+      objectType: "flow",
+      objectId: id,
+      after: { version: ver.version, versionId: ver.id },
+      ip: req.ip,
+    });
     return { ok: true };
   });
 
@@ -908,10 +1253,10 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     if (!(await admin(req, reply))) return;
     const body = z
       .object({
-        name: z.string(),
+        name: lineText(100, 1),
         language: z.enum(["en", "tr"]).default("en"),
-        ttsText: z.string().optional(),
-        filePath: z.string().optional(),
+        ttsText: freeText(5000).optional(),
+        filePath: lineText(1024).optional(),
         /** base64 audio (wav) — written under Asterisk sounds/monosip */
         audioBase64: z.string().optional(),
         /** Generate WAV via TTS from ttsText */
@@ -924,11 +1269,22 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     if (body.filePath && !isPromptFilePath(body.filePath)) {
       return reply.code(400).send({ error: "filePath must be inside the prompt sounds directory" });
     }
+    // A prompt with nothing to play is a silent step in every flow that uses it.
+    if (!body.ttsText?.trim() && !body.audioBase64 && !body.filePath) {
+      return reply.code(400).send({ error: "A prompt needs text to speak or an audio file" });
+    }
     let filePath = body.filePath ?? null;
     const id = crypto.randomUUID();
     if (body.audioBase64) {
-      const { writePromptWav } = await import("../lib/tts.js");
-      const written = await writePromptWav(id, Buffer.from(body.audioBase64, "base64"));
+      // Same checks and conversion as a file upload: only audio Asterisk can
+      // play is stored under the prompt's name.
+      const raw = Buffer.from(body.audioBase64, "base64");
+      if (raw.length < 44) return reply.code(400).send({ error: "File too small" });
+      const { writePromptWav, isLikelyWav } = await import("../lib/tts.js");
+      const { promptAudioToWav } = await import("../lib/moh-audio.js");
+      const wav = await promptAudioToWav(raw, isLikelyWav(raw) ? "wav" : "bin").catch((e: Error) => e);
+      if (wav instanceof Error) return reply.code(400).send({ error: audioErrorForClient(wav) });
+      const written = await writePromptWav(id, wav);
       filePath = written.filePath;
     } else if (body.synthesize && body.ttsText?.trim()) {
       const { synthesizeSpeech, writePromptWav } = await import("../lib/tts.js");
@@ -1015,13 +1371,10 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   app.post("/api/v1/admin/prompts/upload", async (req, reply) => {
     const actor = await admin(req, reply);
     if (!actor) return;
-    // A non-multipart body makes req.file() throw; treat it as a missing file
-    // so the caller gets 400 instead of an unhandled 500.
-    const file = await req
-      .file({ limits: { fileSize: 25 * 1024 * 1024 } })
-      .catch(() => null);
-    if (!file) return reply.code(400).send({ error: "audio file required (field: file)" });
-    const buf = await file.toBuffer();
+    const uploaded = await readUpload(req, 25 * 1024 * 1024);
+    if (uploaded === "missing") return reply.code(400).send({ error: "audio file required (field: file)" });
+    if (uploaded === "too_large") return reply.code(413).send({ error: "File is larger than 25 MB" });
+    const { file, buf } = uploaded;
     if (buf.length < 44) return reply.code(400).send({ error: "File too small" });
     const { writePromptWav, extFromUpload, isLikelyWav } = await import("../lib/tts.js");
     const ext = extFromUpload(file.filename, file.mimetype, buf);
@@ -1040,7 +1393,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     const id = crypto.randomUUID();
     const { promptAudioToWav } = await import("../lib/moh-audio.js");
     const wav = await promptAudioToWav(buf, ext).catch((e: Error) => e);
-    if (wav instanceof Error) return reply.code(400).send({ error: wav.message });
+    if (wav instanceof Error) return reply.code(400).send({ error: audioErrorForClient(wav) });
     const written = await writePromptWav(id, wav);
     const [row] = await db
       .insert(prompts)
@@ -1068,13 +1421,10 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     const { id } = req.params as { id: string };
     const [existing] = await db.select().from(prompts).where(eq(prompts.id, id));
     if (!existing) return reply.code(404).send({ error: "Not found" });
-    // A non-multipart body makes req.file() throw; treat it as a missing file
-    // so the caller gets 400 instead of an unhandled 500.
-    const file = await req
-      .file({ limits: { fileSize: 25 * 1024 * 1024 } })
-      .catch(() => null);
-    if (!file) return reply.code(400).send({ error: "audio file required (field: file)" });
-    const buf = await file.toBuffer();
+    const uploaded = await readUpload(req, 25 * 1024 * 1024);
+    if (uploaded === "missing") return reply.code(400).send({ error: "audio file required (field: file)" });
+    if (uploaded === "too_large") return reply.code(413).send({ error: "File is larger than 25 MB" });
+    const { file, buf } = uploaded;
     if (buf.length < 44) return reply.code(400).send({ error: "File too small" });
     const { writePromptWav, extFromUpload, isLikelyWav } = await import("../lib/tts.js");
     const ext = extFromUpload(file.filename, file.mimetype, buf);
@@ -1085,7 +1435,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     }
     const { promptAudioToWav } = await import("../lib/moh-audio.js");
     const wav = await promptAudioToWav(buf, ext).catch((e: Error) => e);
-    if (wav instanceof Error) return reply.code(400).send({ error: wav.message });
+    if (wav instanceof Error) return reply.code(400).send({ error: audioErrorForClient(wav) });
     const written = await writePromptWav(id, wav);
     if (existing.filePath && existing.filePath !== written.filePath) {
       const { unlink } = await import("node:fs/promises");
@@ -1112,13 +1462,13 @@ export async function adminResourceRoutes(app: FastifyInstance) {
       filePath = cacheRow?.filePath ?? null;
     }
     if (!filePath) return reply.code(404).send({ error: "No audio" });
-    const { createReadStream, existsSync } = await import("node:fs");
+    const { existsSync, statSync } = await import("node:fs");
     if (!isPromptFilePath(filePath) || !existsSync(filePath)) {
       return reply.code(404).send({ error: "File missing" });
     }
     const ext = filePath.split(".").pop()?.toLowerCase() ?? "wav";
     reply.header("content-type", ext === "wav" ? "audio/wav" : "application/octet-stream");
-    return reply.send(createReadStream(filePath));
+    return sendFileWithRange(reply, req.headers.range, filePath, statSync(filePath).size);
   });
 
   app.delete("/api/v1/admin/prompts/:id", async (req, reply) => {
@@ -1127,6 +1477,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     const { id } = req.params as { id: string };
     const [row] = await db.select().from(prompts).where(eq(prompts.id, id));
     if (row) {
+      if (await refuseIfReferenced(reply, "prompt", id)) return;
       if (row.filePath && isPromptFilePath(row.filePath)) {
         const { unlink } = await import("node:fs/promises");
         await unlink(row.filePath).catch(() => undefined);
@@ -1196,14 +1547,16 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     if (!requireInternalSecret(req, reply)) return;
     const body = z
       .object({
-        callId: z.string().min(1),
-        caller: z.string().optional().default(""),
-        callee: z.string().optional().default(""),
+        callId: z.string().min(1).max(64),
+        // Caller id text is free-form ("Name" <number>); keep what fits the column.
+        caller: z.string().optional().default("").transform((v) => v.slice(0, 64)),
+        callee: z.string().optional().default("").transform((v) => v.slice(0, 64)),
         disposition: z.string().optional().default("NOANSWER"),
         billsec: z.coerce.number().int().min(0).optional().default(0),
         duration: z.coerce.number().int().min(0).optional(),
         direction: z.enum(["inbound", "outbound", "internal"]).optional().default("internal"),
-        queueNumber: z.string().optional(),
+        queueNumber: z.string().max(16).optional(),
+        trunk: z.string().max(64).optional(),
         extension: z.string().optional(),
         mos: z.union([z.coerce.number(), z.string()]).optional(),
         jitter: z.union([z.coerce.number(), z.string()]).optional(),
@@ -1247,6 +1600,8 @@ export async function adminResourceRoutes(app: FastifyInstance) {
       return Number.isInteger(n) && n >= 0 ? n : null;
     })();
     const applyQos = async () => {
+      // The endpoint that carried the call: after a failover not the first one tried.
+      await cdrSetTrunk(body.callId, body.trunk);
       if (
         qosPatch.mos == null &&
         qosPatch.jitter == null &&
@@ -1263,6 +1618,11 @@ export async function adminResourceRoutes(app: FastifyInstance) {
           ...(waitSec != null ? { waitSec } : {}),
         })
         .where(eq(cdr.callId, body.callId));
+    };
+    /** Digits of an agent interface (PJSIP/101) when they can be an extension number. */
+    const extensionDigits = (raw: string | undefined) => {
+      const digits = (raw ?? "").replace(/\D/g, "");
+      return digits.length <= 16 ? digits : "";
     };
     const { cdrStart, cdrAnswered, cdrEnd } = await import("../lib/cdr.js");
     const existing = await db.select().from(cdr).where(eq(cdr.callId, body.callId)).limit(1);
@@ -1283,7 +1643,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
           .where(eq(cdr.callId, body.callId));
       }
       // Queue answering agent (MEMBERINTERFACE → extension) for portal call list
-      const agentExt = (body.extension ?? "").replace(/\D/g, "");
+      const agentExt = extensionDigits(body.extension);
       if (agentExt) {
         await db
           .update(cdr)
@@ -1304,15 +1664,20 @@ export async function adminResourceRoutes(app: FastifyInstance) {
       }
       return { ok: true, updated: true };
     }
-    const agentExtNew = (body.extension ?? "").replace(/\D/g, "");
-    await cdrStart({
+    const agentExtNew = extensionDigits(body.extension);
+    // The call is filed under an extension only when the caller is one: a
+    // caller id from outside is not an extension number (and may not fit).
+    const callerExt = /^\d{1,16}$/.test(body.caller) && (await objectExists("extension", body.caller));
+    const started = await cdrStart({
       callId: body.callId,
       direction: body.direction,
       caller: body.caller,
       callee: body.callee,
-      extensionNumber: agentExtNew || body.caller || undefined,
+      extensionNumber: agentExtNew || (callerExt ? body.caller : undefined),
       queueNumber: body.queueNumber,
     });
+    // The dialplan must not be told the call was recorded when it was not.
+    if (!started) return reply.code(500).send({ error: "CDR could not be stored" });
     if (disposition === "ANSWERED" || body.billsec > 0) await cdrAnswered(body.callId);
     await cdrEnd(body.callId, disposition, {
       billsec: body.billsec,
@@ -1368,10 +1733,16 @@ export async function adminResourceRoutes(app: FastifyInstance) {
       body.file.replace("/var/spool/asterisk/recording/", "/data/recordings/"),
       body.file.replace("/data/recordings/", "/var/spool/asterisk/recording/"),
     ];
-    const filePath = candidates.find((p) => existsSync(p)) ?? body.file;
-    if (!existsSync(filePath)) {
+    const filePath = candidates.find((p) => existsSync(p));
+    if (!filePath) {
       console.warn(`[recording] file missing: ${body.file}`);
       return reply.code(400).send({ error: "recording file missing" });
+    }
+    // This hook deletes short recordings and registers the rest for playback:
+    // it must only ever touch files of the recordings volume.
+    if (!isPathInside(filePath, recordingRoots())) {
+      console.warn(`[recording] refused path outside the recordings directory: ${body.file}`);
+      return reply.code(400).send({ error: "recording file is outside the recordings directory" });
     }
     let sizeBytes = 0;
     try {
@@ -1584,6 +1955,10 @@ export async function adminResourceRoutes(app: FastifyInstance) {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     if (!ready) return reply.code(400).send({ error: "recording file missing" });
+    // The inbox streams and deletes this file later: only mailbox recordings qualify.
+    if (!isPathInside(body.file, await voicemailRoots())) {
+      return reply.code(400).send({ error: "recording file is outside the voicemail directory" });
+    }
     const { voicemails } = await import("../db/schema.js");
     const { existingVoicemail, resolveVoicemailCaller, usableCaller } = await import("../lib/voicemail-inbox.js");
     const caller = await resolveVoicemailCaller(body.file, body.caller);
@@ -1672,18 +2047,26 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   app.post("/api/v1/admin/moh", async (req, reply) => {
     if (!(await admin(req, reply))) return;
     const body = z
-      .object({ name: z.string().trim().min(1).max(100), files: z.array(z.string()).default([]) })
+      .object({ name: MohClassNameSchema, files: z.array(MohFileName).max(500).default([]) })
       .parse(req.body);
     // Class names are Asterisk section names ([name]) and directory names: one per name.
     const key = body.name.toLowerCase();
     if (key === "default") return reply.code(409).send({ error: "“default” is the built-in hold music class" });
     const { mohClassDir } = await import("../lib/moh-audio.js");
-    if (!isMohClassDir(mohClassDir(body.name))) {
-      return reply.code(400).send({ error: "Invalid hold music class name" });
-    }
     const existing = await db.select({ name: mohClasses.name }).from(mohClasses);
-    if (existing.some((m) => m.name.trim().toLowerCase() === key)) {
-      return reply.code(409).send({ error: `A hold music class named “${body.name}” already exists` });
+    // Two classes must never share a name, a directory or an Asterisk section:
+    // each would list, play and delete the other's files. All three compare
+    // without case (file systems and Asterisk's class lookup ignore it).
+    const dir = mohClassDir(body.name).toLowerCase();
+    const section = mohSectionName(body.name).toLowerCase();
+    const taken = existing.find(
+      (m) =>
+        m.name.trim().toLowerCase() === key ||
+        mohClassDir(m.name).toLowerCase() === dir ||
+        mohSectionName(m.name).toLowerCase() === section,
+    );
+    if (taken) {
+      return reply.code(409).send({ error: `A hold music class named “${taken.name}” already exists` });
     }
     const [row] = await db.insert(mohClasses).values(body).returning();
     await tryReloadAsterisk();
@@ -1696,17 +2079,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     const [row] = await db.select().from(mohClasses).where(eq(mohClasses.id, id));
     if (!row) return reply.code(404).send({ error: "Not found" });
     // Refuse while something still plays it
-    const usedByQueues = await db.select({ name: queues.name }).from(queues).where(eq(queues.mohId, id));
-    const allFlows = await db.select({ name: flows.name, draftJson: flows.draftJson }).from(flows);
-    const needle = JSON.stringify(row.name);
-    const usedByFlows = allFlows.filter((f) => JSON.stringify(f.draftJson ?? {}).includes(needle));
-    if (usedByQueues.length || usedByFlows.length) {
-      const where = [
-        ...usedByQueues.map((q) => `queue “${q.name}”`),
-        ...usedByFlows.map((f) => `IVR “${f.name}”`),
-      ].join(", ");
-      return reply.code(409).send({ error: `In use by ${where} — change it there first`, usedBy: where });
-    }
+    if (await refuseIfReferenced(reply, "moh", id)) return;
     await db.delete(mohClasses).where(eq(mohClasses.id, id));
     // Files live in a directory per *name*; keep it if another class still has that name.
     const sameName = (await db.select({ name: mohClasses.name }).from(mohClasses)).some(
@@ -1726,13 +2099,10 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     const { id } = req.params as { id: string };
     const [row] = await db.select().from(mohClasses).where(eq(mohClasses.id, id));
     if (!row) return reply.code(404).send({ error: "Not found" });
-    // A non-multipart body makes req.file() throw; treat it as a missing file
-    // so the caller gets 400 instead of an unhandled 500.
-    const file = await req
-      .file({ limits: { fileSize: 40 * 1024 * 1024 } })
-      .catch(() => null);
-    if (!file) return reply.code(400).send({ error: "file required" });
-    const buf = await file.toBuffer();
+    const uploaded = await readUpload(req, 40 * 1024 * 1024);
+    if (uploaded === "missing") return reply.code(400).send({ error: "file required" });
+    if (uploaded === "too_large") return reply.code(413).send({ error: "File is larger than 40 MB" });
+    const { file, buf } = uploaded;
     if (buf.length < 64) return reply.code(400).send({ error: "File too small" });
     try {
       const { writeMohAudioFile } = await import("../lib/moh-audio.js");
@@ -1751,7 +2121,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
         converted: written.converted,
       };
     } catch (e) {
-      return reply.code(400).send({ error: (e as Error).message });
+      return reply.code(400).send({ error: audioErrorForClient(e) });
     }
   });
 
@@ -1773,7 +2143,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     const [row] = await db.select().from(mohClasses).where(eq(mohClasses.id, id));
     if (!row) return reply.code(404).send({ error: "Not found" });
     const { mohClassDir } = await import("../lib/moh-audio.js");
-    const { createReadStream, existsSync, readdirSync } = await import("node:fs");
+    const { existsSync, readdirSync, statSync } = await import("node:fs");
     const path = await import("node:path");
     const dir = mohClassDir(row.name);
     // Prefer exact name; fall back to converted .wav (uploads always store 8 kHz WAV)
@@ -1801,9 +2171,8 @@ export async function adminResourceRoutes(app: FastifyInstance) {
             ? "audio/ogg"
             : "application/octet-stream";
     reply.header("content-type", ctype);
-    reply.header("accept-ranges", "bytes");
     reply.header("cache-control", "private, max-age=60");
-    return reply.send(createReadStream(filePath));
+    return sendFileWithRange(reply, req.headers.range, filePath, statSync(filePath).size);
   });
 
   app.delete("/api/v1/admin/moh/:id/files/:filename", async (req, reply) => {
@@ -1816,14 +2185,44 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     const { unlink } = await import("node:fs/promises");
     const path = await import("node:path");
     const filePath = path.join(mohClassDir(row.name), safe);
-    await unlink(filePath).catch(() => undefined);
-    const files = (Array.isArray(row.files) ? (row.files as string[]) : []).filter((f) => f !== safe);
+    const listed = row.files as string[];
+    const removed = await unlink(filePath).then(
+      () => true,
+      () => false,
+    );
+    // Neither on disk nor in the class: there was nothing to delete.
+    if (!removed && !listed.includes(safe)) return reply.code(404).send({ error: "Not found" });
+    const files = listed.filter((f) => f !== safe);
     await db.update(mohClasses).set({ files }).where(eq(mohClasses.id, id));
     await tryReloadAsterisk();
     return { ok: true, files };
   });
 
   // CDR / recordings / missed
+  type CdrFilterQuery = {
+    from?: string;
+    to?: string;
+    caller?: string;
+    disposition?: string;
+    direction?: string;
+    number?: string;
+  };
+  /** Rows per query of the CSV export. */
+  const CDR_EXPORT_BATCH = 2000;
+
+  /** The call-log filters, shared by the list and its CSV export. */
+  function cdrFilter(q: CdrFilterQuery) {
+    const clauses = [];
+    if (q.from) clauses.push(gte(cdr.startedAt, new Date(q.from)));
+    if (q.to) clauses.push(lte(cdr.startedAt, new Date(q.to)));
+    if (q.caller) clauses.push(like(cdr.caller, `%${q.caller}%`));
+    const num = numberSearch(q.number);
+    if (num) clauses.push(or(like(cdr.caller, `%${num}%`), like(cdr.callee, `%${num}%`))!);
+    if (q.disposition) clauses.push(eq(cdr.disposition, q.disposition));
+    if (q.direction) clauses.push(eq(cdr.direction, q.direction));
+    return clauses.length ? and(...clauses) : undefined;
+  }
+
   app.get("/api/v1/admin/cdr", async (req, reply) => {
     if (!(await admin(req, reply))) return;
     const q = req.query as {
@@ -1837,15 +2236,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
       page?: string;
       pageSize?: string;
     };
-    const clauses = [];
-    if (q.from) clauses.push(gte(cdr.startedAt, new Date(q.from)));
-    if (q.to) clauses.push(lte(cdr.startedAt, new Date(q.to)));
-    if (q.caller) clauses.push(like(cdr.caller, `%${q.caller}%`));
-    const num = numberSearch(q.number);
-    if (num) clauses.push(or(like(cdr.caller, `%${num}%`), like(cdr.callee, `%${num}%`))!);
-    if (q.disposition) clauses.push(eq(cdr.disposition, q.disposition));
-    if (q.direction) clauses.push(eq(cdr.direction, q.direction));
-    const where = clauses.length ? and(...clauses) : undefined;
+    const where = cdrFilter(q);
     const paged = pageParams(q);
     // A non-numeric or non-positive ?limit falls back to the default instead of LIMIT NaN.
     const lim = paged ? paged.pageSize : Math.min(Math.max(1, Math.floor(Number(q.limit)) || 500), 2000);
@@ -1870,47 +2261,60 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     return { items: await withRec(), total: n, page: paged.page, pageSize: paged.pageSize };
   });
 
+  /**
+   * The call log as CSV, one query per batch: a year of calls is hundreds of
+   * thousands of rows, which must neither be cut short nor held in memory.
+   * Each batch starts after the last row of the one before (newest first, id
+   * as the tie-break), so the cost per batch does not grow with the offset.
+   */
+  async function* cdrExportCsv(where: SQL | undefined): AsyncGenerator<string> {
+    yield "callId,startedAt,direction,caller,callee,disposition,duration,billsec,dnd\n";
+    let after: SQL | undefined;
+    let lead = "";
+    for (;;) {
+      const rows = await db
+        .select({
+          ...getTableColumns(cdr),
+          // A JS Date keeps milliseconds; the column keeps microseconds. The
+          // next batch must start from the exact stored value.
+          cursor: sql<string>`${cdr.startedAt}::text`,
+        })
+        .from(cdr)
+        .where(and(where, after))
+        .orderBy(desc(cdr.startedAt), desc(cdr.id))
+        .limit(CDR_EXPORT_BATCH);
+      if (!rows.length) return;
+      yield lead +
+        rows
+          .map((r) =>
+            [
+              r.callId,
+              r.startedAt.toISOString(),
+              r.direction,
+              r.caller,
+              r.callee,
+              r.disposition,
+              r.duration,
+              r.billsec,
+              r.dndFlag ? 1 : 0,
+            ]
+              .map(csvCell)
+              .join(","),
+          )
+          .join("\n");
+      if (rows.length < CDR_EXPORT_BATCH) return;
+      lead = "\n";
+      const last = rows[rows.length - 1];
+      after = sql`(${cdr.startedAt}, ${cdr.id}) < (${last.cursor}::timestamptz, ${last.id}::uuid)`;
+    }
+  }
+
   app.get("/api/v1/admin/cdr/export", async (req, reply) => {
     if (!(await admin(req, reply))) return;
-    const q = req.query as { from?: string; to?: string };
-    let rows;
-    if (q.from || q.to) {
-      const clauses = [];
-      if (q.from) clauses.push(gte(cdr.startedAt, new Date(q.from)));
-      if (q.to) clauses.push(lte(cdr.startedAt, new Date(q.to)));
-      rows = await db
-        .select()
-        .from(cdr)
-        .where(and(...clauses))
-        .orderBy(desc(cdr.startedAt))
-        .limit(5000);
-    } else {
-      rows = await db.select().from(cdr).orderBy(desc(cdr.startedAt)).limit(5000);
-    }
-    const header =
-      "callId,startedAt,direction,caller,callee,disposition,duration,billsec,dnd\n";
-    const csv =
-      header +
-      rows
-        .map((r) =>
-          [
-            r.callId,
-            r.startedAt.toISOString(),
-            r.direction,
-            r.caller,
-            r.callee,
-            r.disposition,
-            r.duration,
-            r.billsec,
-            r.dndFlag ? 1 : 0,
-          ]
-            .map(csvCell)
-            .join(","),
-        )
-        .join("\n");
     reply.header("content-type", "text/csv");
     reply.header("content-disposition", 'attachment; filename="cdr.csv"');
-    return csv;
+    // The export holds what the list shows for the same filters, all of it.
+    return reply.send(Readable.from(cdrExportCsv(cdrFilter(req.query as CdrFilterQuery))));
   });
 
   app.get("/api/v1/admin/cdr/:id/timeline", async (req, reply) => {
@@ -2014,7 +2418,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     if (!z.guid().safeParse(id).success) return reply.code(404).send({ error: "Not found" });
     const [rec] = await db.select().from(recordings).where(eq(recordings.id, id));
     if (!rec) return reply.code(404).send({ error: "Not found" });
-    const { createReadStream, existsSync, statSync } = await import("node:fs");
+    const { existsSync, statSync } = await import("node:fs");
     if (!existsSync(rec.filePath)) return reply.code(404).send({ error: "File missing" });
     const st = statSync(rec.filePath);
     if (st.size < 128) return reply.code(404).send({ error: "Recording file is empty" });
@@ -2028,10 +2432,8 @@ export async function adminResourceRoutes(app: FastifyInstance) {
       const { audioContentType } = await import("../lib/audio-mime.js");
       reply.header("content-type", audioContentType(rec.filePath));
     }
-    reply.header("content-length", String(st.size));
-    reply.header("accept-ranges", "bytes");
     reply.header("cache-control", "private, max-age=60");
-    return reply.send(createReadStream(rec.filePath));
+    return sendFileWithRange(reply, req.headers.range, rec.filePath, st.size);
   });
 
   app.get("/api/v1/admin/recordings/:id/download", async (req, reply) => {
@@ -2041,7 +2443,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     if (!z.guid().safeParse(id).success) return reply.code(404).send({ error: "Not found" });
     const [rec] = await db.select().from(recordings).where(eq(recordings.id, id));
     if (!rec) return reply.code(404).send({ error: "Not found" });
-    const { createReadStream, existsSync } = await import("node:fs");
+    const { existsSync, statSync } = await import("node:fs");
     if (!existsSync(rec.filePath)) return reply.code(404).send({ error: "File missing" });
     await db.insert(recordingAccessLog).values({
       recordingId: id,
@@ -2054,7 +2456,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
       reply.header("content-type", audioContentType(rec.filePath));
       reply.header("content-disposition", `attachment; filename="${audioFilename(id, rec.filePath)}"`);
     }
-    return reply.send(createReadStream(rec.filePath));
+    return sendFileWithRange(reply, req.headers.range, rec.filePath, statSync(rec.filePath).size);
   });
 
   app.get("/api/v1/admin/recordings/:id/access-log", async (req, reply) => {
@@ -2076,7 +2478,12 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     if (!(await admin(req, reply))) return;
     const { id } = req.params as { id: string };
     const body = z.object({ status: z.enum(["pending", "returned", "ignored"]) }).parse(req.body);
-    await db.update(missedCalls).set({ status: body.status }).where(eq(missedCalls.id, id));
+    const [row] = await db
+      .update(missedCalls)
+      .set({ status: body.status })
+      .where(eq(missedCalls.id, id))
+      .returning({ id: missedCalls.id });
+    if (!row) return reply.code(404).send({ error: "Not found" });
     return { ok: true };
   });
 
@@ -2130,6 +2537,8 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   app.get("/api/v1/admin/schedules/:id/status", async (req, reply) => {
     if (!(await admin(req, reply))) return;
     const { id } = req.params as { id: string };
+    // "closed" is an answer about a schedule, not about one that is not there.
+    if (!(await objectExists("schedule", id))) return reply.code(404).send({ error: "Not found" });
     const { evaluateScheduleStatus } = await import("../asterisk/routing.js");
     const status = await evaluateScheduleStatus(id);
     return { status, at: new Date().toISOString() };
@@ -2157,9 +2566,25 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     return rows[0] ?? { total: 0, avgMos: 0, avgJitter: 0, avgLoss: 0 };
   });
 
+  /** False only when Asterisk answers that it has no such channel. */
+  async function liveChannelKnown(channelId: string): Promise<boolean> {
+    const basic = Buffer.from(`${config.asterisk.ariUser}:${config.asterisk.ariPassword}`).toString("base64");
+    try {
+      const res = await fetch(`${config.asterisk.ariUrl}/ari/channels/${encodeURIComponent(channelId)}`, {
+        headers: { Authorization: `Basic ${basic}` },
+        signal: AbortSignal.timeout(3000),
+      });
+      return res.status !== 404;
+    } catch {
+      // Asterisk unreachable: let the hangup itself report that.
+      return true;
+    }
+  }
+
   app.post("/api/v1/admin/live/calls/:id/hangup", async (req, reply) => {
     if (!(await admin(req, reply))) return;
     const { id } = req.params as { id: string };
+    if (!(await liveChannelKnown(id))) return reply.code(404).send({ error: "Not found" });
     await ari.hangup(id);
     // Also clear any snoop children left from failed spy
     void ari.hangupOrphanSnoops();
@@ -2243,7 +2668,8 @@ export async function adminResourceRoutes(app: FastifyInstance) {
         avgWait: sql<number>`coalesce(avg(${waitExpr}) filter (where ${cdr.disposition} = 'ANSWERED'),0)::int`,
       })
       .from(cdr)
-      .where(where)
+      // Calls that never entered a queue are not a queue of their own.
+      .where(and(where, isNotNull(cdr.queueNumber)))
       .groupBy(cdr.queueNumber);
   });
 
@@ -2264,19 +2690,20 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   app.get("/api/v1/admin/reports/ivr", async (req, reply) => {
     if (!(await admin(req, reply))) return;
     const q = req.query as { from?: string; to?: string };
-    const inRange = (at: Date | null) => {
-      if (!at) return true;
-      if (q.from && at < new Date(q.from)) return false;
-      if (q.to && at > new Date(q.to)) return false;
-      return true;
-    };
-    const events = await db
+    // The period is part of the query: limiting first returned the newest 500
+    // events of all time and then dropped those outside the period.
+    const inPeriod = (type: string) =>
+      and(
+        eq(callEvents.type, type),
+        ...(q.from ? [gte(callEvents.at, new Date(q.from))] : []),
+        ...(q.to ? [lte(callEvents.at, new Date(q.to))] : []),
+      );
+    const filtered = await db
       .select()
       .from(callEvents)
-      .where(eq(callEvents.type, "ivr.dtmf"))
+      .where(inPeriod("ivr.dtmf"))
       .orderBy(desc(callEvents.at))
       .limit(500);
-    const filtered = events.filter((e) => inRange(e.at));
     const counts: Record<string, number> = {};
     for (const e of filtered) {
       const digit = String((e.data as { digit?: string })?.digit ?? "?");
@@ -2285,11 +2712,11 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     const exits = await db
       .select()
       .from(callEvents)
-      .where(eq(callEvents.type, "flow.exit"))
+      .where(inPeriod("flow.exit"))
       .orderBy(desc(callEvents.at))
       .limit(500);
     const hangups: Record<string, number> = {};
-    for (const e of exits.filter((x) => inRange(x.at))) {
+    for (const e of exits) {
       const d = e.data as { nodeId?: string; reason?: string; nodeType?: string };
       const key = d.nodeType
         ? `${d.nodeType}:${d.nodeId ?? "?"}`
@@ -2434,7 +2861,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   app.post("/api/v1/admin/secrets", async (req, reply) => {
     const actor = await admin(req, reply);
     if (!actor) return;
-    const body = z.object({ name: z.string().min(1).max(100), value: z.string().min(1) }).parse(req.body);
+    const body = z.object({ name: lineText(100, 1), value: z.string().min(1) }).parse(req.body);
     const [row] = await db
       .insert(secrets)
       .values({ name: body.name, valueEnc: encrypt(body.value) })
@@ -2453,7 +2880,8 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     const actor = await admin(req, reply);
     if (!actor) return;
     const { id } = req.params as { id: string };
-    await db.delete(secrets).where(eq(secrets.id, id));
+    const [gone] = await db.delete(secrets).where(eq(secrets.id, id)).returning({ id: secrets.id });
+    if (!gone) return reply.code(404).send({ error: "Not found" });
     await writeAudit({
       actor: actor as never,
       action: "secret.delete",
@@ -2472,6 +2900,10 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   app.post("/api/v1/admin/webhooks", async (req, reply) => {
     if (!(await admin(req, reply))) return;
     const body = WebhookSchema.parse(req.body);
+    // Deliveries are HTTP POSTs; file:, ftp: and the like are never a webhook.
+    if (!["http:", "https:"].includes(new URL(body.url).protocol)) {
+      return reply.code(400).send({ error: "Webhook URL must start with http:// or https://" });
+    }
     const [row] = await db
       .insert(webhooks)
       .values({ ...body, secret: randomSecret(24) })
@@ -2482,7 +2914,8 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   app.delete("/api/v1/admin/webhooks/:id", async (req, reply) => {
     if (!(await admin(req, reply))) return;
     const { id } = req.params as { id: string };
-    await db.delete(webhooks).where(eq(webhooks.id, id));
+    const [gone] = await db.delete(webhooks).where(eq(webhooks.id, id)).returning({ id: webhooks.id });
+    if (!gone) return reply.code(404).send({ error: "Not found" });
     return { ok: true };
   });
 
@@ -2507,9 +2940,14 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     return rows.map(publicApiKey);
   });
 
+  /** API keys open the integration API: every change to one is on record (never its secrets). */
+  const auditApiKey = (req: FastifyRequest, actor: unknown, action: string, id: string, after?: unknown) =>
+    writeAudit({ actor: actor as never, action: `api_key.${action}`, objectType: "api_key", objectId: id, after, ip: req.ip });
+
   app.post("/api/v1/admin/api-keys", async (req, reply) => {
-    if (!(await admin(req, reply))) return;
-    const body = z.object({ ...apiKeyWrite, name: z.string().min(1) }).parse(req.body);
+    const actor = await admin(req, reply);
+    if (!actor) return;
+    const body = z.object({ ...apiKeyWrite, name: ApiKeyName }).parse(req.body);
     const key = `monosip_${randomSecret(20)}`;
     const barrier = randomSecret(32);
     const barrierHash = hashToken(barrier);
@@ -2529,11 +2967,13 @@ export async function adminResourceRoutes(app: FastifyInstance) {
         expiresAt: body.expiresAt ? new Date(body.expiresAt) : null,
       })
       .returning();
+    await auditApiKey(req, actor, "create", row.id, { name: row.name, permissions: row.permissions });
     return { ...publicApiKey(row), key, barrier };
   });
 
   app.post("/api/v1/admin/api-keys/:id/barrier", async (req, reply) => {
-    if (!(await admin(req, reply))) return;
+    const actor = await admin(req, reply);
+    if (!actor) return;
     const { id } = req.params as { id: string };
     const [current] = await db.select().from(apiKeys).where(eq(apiKeys.id, id));
     if (!current) return reply.code(404).send({ error: "Not found" });
@@ -2546,11 +2986,13 @@ export async function adminResourceRoutes(app: FastifyInstance) {
       .where(eq(apiKeys.id, id))
       .returning();
     if (!row) return reply.code(404).send({ error: "Not found" });
+    await auditApiKey(req, actor, "rotate", id);
     return { ...publicApiKey(row), key, barrier };
   });
 
   app.patch("/api/v1/admin/api-keys/:id", async (req, reply) => {
-    if (!(await admin(req, reply))) return;
+    const actor = await admin(req, reply);
+    if (!actor) return;
     const { id } = req.params as { id: string };
     const body = z.object(apiKeyWrite).parse(req.body);
     const patch = {
@@ -2571,13 +3013,17 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     }
     const [row] = await db.update(apiKeys).set(patch).where(eq(apiKeys.id, id)).returning();
     if (!row) return reply.code(404).send({ error: "Not found" });
+    await auditApiKey(req, actor, "update", id, patch);
     return publicApiKey(row);
   });
 
   app.delete("/api/v1/admin/api-keys/:id", async (req, reply) => {
-    if (!(await admin(req, reply))) return;
+    const actor = await admin(req, reply);
+    if (!actor) return;
     const { id } = req.params as { id: string };
-    await db.delete(apiKeys).where(eq(apiKeys.id, id));
+    const [gone] = await db.delete(apiKeys).where(eq(apiKeys.id, id)).returning({ name: apiKeys.name });
+    if (!gone) return reply.code(404).send({ error: "Not found" });
+    await auditApiKey(req, actor, "delete", id, { name: gone.name });
     return { ok: true };
   });
 
@@ -2732,34 +3178,63 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   });
 
   async function buildBackup() {
-    return {
+    const data: Record<string, unknown> = {
+      format: BACKUP_FORMAT,
       at: new Date().toISOString(),
-      extensions: await db.select().from(extensions),
-      trunks: await db.select().from(trunks),
-      queues: await db.select().from(queues),
-      flows: await db.select().from(flows),
-      settings: await db.select().from(settings),
-      inboundRoutes: await db.select().from(inboundRoutes),
-      outboundRoutes: await db.select().from(outboundRoutes),
-      blacklist: await db.select().from(blacklist),
+      notIncluded: [
+        "audio files on disk (prompts, hold music, recordings, voicemail): copy the data volume for those",
+        "call history, recordings and voicemail lists, missed calls, audit log, IP bans, admin accounts and sessions",
+      ],
     };
+    for (const part of BACKUP_PARTS) data[part.key] = await db.select().from(part.table);
+    return data;
   }
 
-  app.get("/api/v1/admin/backups", async (req, reply) => {
-    if (!(await admin(req, reply))) return;
+  /** The file holds password hashes and encrypted secrets: taking one is on record. */
+  async function sendBackup(req: FastifyRequest, reply: FastifyReply) {
+    const actor = await admin(req, reply);
+    if (!actor) return;
     const data = await buildBackup();
+    await writeAudit({ actor: actor as never, action: "backup.download", objectType: "backup", ip: req.ip });
     reply.header("content-type", "application/json");
     reply.header("content-disposition", `attachment; filename="monosip-backup-${Date.now()}.json"`);
     return data;
-  });
+  }
 
-  app.post("/api/v1/admin/backups", async (req, reply) => {
-    if (!(await admin(req, reply))) return;
-    const data = await buildBackup();
-    reply.header("content-type", "application/json");
-    reply.header("content-disposition", `attachment; filename="monosip-backup-${Date.now()}.json"`);
-    return data;
-  });
+  app.get("/api/v1/admin/backups", sendBackup);
+  app.post("/api/v1/admin/backups", sendBackup);
+
+  /**
+   * Restore a complete (v2) backup in one transaction: every object in the file
+   * is written back under its id, and the members, ranges and forwarding rules
+   * of those objects are replaced by the ones in the file. Objects the file does
+   * not know are left alone. Returns the number of rows written.
+   */
+  async function restoreFullBackup(body: Record<string, unknown>): Promise<number> {
+    const Rows = z.array(z.looseObject({ id: z.union([z.guid(), z.number().int()]) }));
+    const parts = BACKUP_PARTS.map((part) => ({ ...part, rows: Rows.parse(body[part.key] ?? []) }));
+    const idsOf = (key: string) => parts.find((p) => p.key === key)!.rows.map((r) => String(r.id));
+    let restored = 0;
+    await db.transaction(async (tx) => {
+      for (const part of parts) {
+        const columns = getTableColumns(part.table) as Record<string, PgColumn>;
+        let rows = part.rows.map((raw) => backupRow(columns, raw));
+        if (part.childOf) {
+          // Children are replaced per parent in the file; a child whose parent
+          // is not in the file has nowhere to go.
+          const parentIds = idsOf(part.childOf.key);
+          rows = rows.filter((r) => parentIds.includes(String(r[part.childOf!.column])));
+          if (parentIds.length) await tx.delete(part.table).where(inArray(columns[part.childOf.column], parentIds));
+        }
+        for (const row of rows) {
+          const { id: _id, ...rest } = row;
+          await tx.insert(part.table).values(row).onConflictDoUpdate({ target: columns.id, set: rest });
+        }
+        restored += rows.length;
+      }
+    });
+    return restored;
+  }
 
   /** Run recording archive once (local path + optional SFTP). */
   app.post("/api/v1/admin/archive/run", async (req, reply) => {
@@ -2794,6 +3269,29 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   app.post("/api/v1/admin/backups/restore", async (req, reply) => {
     const actor = await admin(req, reply);
     if (!actor) return;
+    if ((req.body as { format?: unknown } | null)?.format === BACKUP_FORMAT) {
+      let restored: number;
+      try {
+        restored = await restoreFullBackup(req.body as Record<string, unknown>);
+      } catch (e) {
+        const issue = (e as { issues?: Array<{ path: PropertyKey[]; message: string }> }).issues?.[0];
+        // The driver's own message: the wrapping one quotes the statement and its values.
+        const cause = ((e as { cause?: Error }).cause ?? (e as Error)).message;
+        const why = issue ? `${issue.path.join(".")}: ${issue.message}` : cause.split("\n")[0].slice(0, 200);
+        return reply.code(400).send({ error: `Backup could not be restored, nothing was changed (${why})` });
+      }
+      await writeAudit({
+        actor: actor as never,
+        action: "backup.restore",
+        objectType: "backup",
+        after: { restored, format: BACKUP_FORMAT },
+        ip: req.ip,
+      });
+      await tryReloadAsterisk();
+      return { ok: true, restored, format: BACKUP_FORMAT };
+    }
+
+    // Backups taken before the complete format: only these parts, restored as before.
     const body = z
       .object({
         settings: z.array(z.any()).optional(),
@@ -2980,13 +3478,26 @@ export async function adminResourceRoutes(app: FastifyInstance) {
     const body = z
       .object({
         extensionId: z.guid(),
-        model: z.string().optional(),
-        mac: z.string().optional(),
-        provisioningProfile: z.string().optional(),
+        model: z.string().max(64).optional(),
+        mac: z.string().max(64).nullable().optional(),
+        provisioningProfile: z.string().max(64).optional(),
       })
       .parse(req.body);
-    const [row] = await db.insert(devices).values(body).returning();
-    return row;
+    const mac = normalizeMac(body.mac);
+    if (mac === false) {
+      return reply.code(400).send({ error: "MAC address must be 12 hex digits (aa:bb:cc:dd:ee:ff)" });
+    }
+    if (!(await objectExists("extension", body.extensionId))) {
+      return reply.code(400).send({ error: "Extension does not exist" });
+    }
+    // Provisioning finds the device by MAC: a second one with the same MAC
+    // would make the first device's configuration URL stop working.
+    const sameMac = mac
+      ? (await db.select({ mac: devices.mac }).from(devices)).some((d) => normalizeMac(d.mac) === mac)
+      : false;
+    if (sameMac) return reply.code(409).send({ error: `A device with MAC ${mac} already exists` });
+    const [row] = await db.insert(devices).values({ ...body, mac }).returning();
+    return { ...row, provisionSecretEnc: undefined };
   });
 
   app.get("/api/v1/admin/devices/:id/qr", async (req, reply) => {
@@ -3078,20 +3589,26 @@ export async function adminResourceRoutes(app: FastifyInstance) {
         scheduleId: z.guid().optional(),
         items: z.array(
           z.object({
-            date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-            name: z.string().min(1),
+            date: CalendarDate,
+            name: lineText(100, 1),
             halfDay: z.boolean().optional(),
           }),
         ),
       })
       .parse(req.body);
-    for (const it of body.items) {
-      await db.insert(holidays).values({
-        scheduleId: body.scheduleId ?? null,
-        date: it.date,
-        name: it.name,
-        halfDay: it.halfDay ?? false,
-      });
+    if (body.scheduleId && !(await objectExists("schedule", body.scheduleId))) {
+      return reply.code(400).send({ error: "Schedule does not exist" });
+    }
+    // One statement: either the whole list is stored or none of it.
+    if (body.items.length) {
+      await db.insert(holidays).values(
+        body.items.map((it) => ({
+          scheduleId: body.scheduleId ?? null,
+          date: it.date,
+          name: it.name,
+          halfDay: it.halfDay ?? false,
+        })),
+      );
     }
     return { ok: true, count: body.items.length };
   });
@@ -3106,6 +3623,9 @@ export async function adminResourceRoutes(app: FastifyInstance) {
         locale: z.enum(["en", "tr"]).optional(),
       })
       .parse(req.body ?? {});
+    if (body.scheduleId && !(await objectExists("schedule", body.scheduleId))) {
+      return reply.code(400).send({ error: "Schedule does not exist" });
+    }
     const year = body.year ?? new Date().getFullYear();
     const en = body.locale === "en";
     // Shifting bayrams (Diyanet-style published dates) + fixed national days
@@ -3156,29 +3676,40 @@ export async function adminResourceRoutes(app: FastifyInstance) {
       ...(bayrams[year] ?? []),
     ];
     let inserted = 0;
-    for (const it of fixed) {
-      const existing = await db
-        .select()
-        .from(holidays)
-        .where(
-          and(
-            eq(holidays.date, it.date),
-            body.scheduleId
-              ? eq(holidays.scheduleId, body.scheduleId)
-              : sql`${holidays.scheduleId} IS NULL`,
-          ),
-        )
-        .limit(1);
-      if (existing[0]) continue;
-      await db.insert(holidays).values({
-        scheduleId: body.scheduleId ?? null,
-        date: it.date,
-        name: it.name,
-        halfDay: it.halfDay ?? false,
-      });
-      inserted++;
-    }
-    return { ok: true, year, inserted, total: fixed.length };
+    await db.transaction(async (tx) => {
+      for (const it of fixed) {
+        const existing = await tx
+          .select()
+          .from(holidays)
+          .where(
+            and(
+              eq(holidays.date, it.date),
+              body.scheduleId
+                ? eq(holidays.scheduleId, body.scheduleId)
+                : sql`${holidays.scheduleId} IS NULL`,
+            ),
+          )
+          .limit(1);
+        if (existing[0]) continue;
+        await tx.insert(holidays).values({
+          scheduleId: body.scheduleId ?? null,
+          date: it.date,
+          name: it.name,
+          halfDay: it.halfDay ?? false,
+        });
+        inserted++;
+      }
+    });
+    // The religious holidays move every year and are only known for some years:
+    // the caller is told when a year came without them.
+    return {
+      ok: true,
+      year,
+      inserted,
+      total: fixed.length,
+      religiousHolidays: year in bayrams,
+      completeYears: Object.keys(bayrams).map(Number),
+    };
   });
 
   app.get("/api/v1/admin/flows/:id/export", async (req, reply) => {
@@ -3204,7 +3735,7 @@ export async function adminResourceRoutes(app: FastifyInstance) {
         name: z.string().optional(),
       })
       .parse(req.body);
-    const errors = validateFlow(body.draftJson as never);
+    const errors = await validateStoredFlow(body.draftJson as never, id);
     if (errors.length) return reply.code(400).send({ error: "Invalid flow", errors });
     const [row] = await db
       .update(flows)
@@ -3251,7 +3782,8 @@ export async function adminResourceRoutes(app: FastifyInstance) {
   app.delete("/api/v1/admin/devices/:id", async (req, reply) => {
     if (!(await admin(req, reply))) return;
     const { id } = req.params as { id: string };
-    await db.delete(devices).where(eq(devices.id, id));
+    const [gone] = await db.delete(devices).where(eq(devices.id, id)).returning({ id: devices.id });
+    if (!gone) return reply.code(404).send({ error: "Not found" });
     return { ok: true };
   });
 

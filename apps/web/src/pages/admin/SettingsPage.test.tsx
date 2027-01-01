@@ -270,12 +270,12 @@ describe("SettingsPage general settings", () => {
 
   it("saves from the security and SMTP sections too", async () => {
     await ready();
-    set(screen.getByLabelText("smtpHost"), "smtp.x");
-    set(screen.getByLabelText("smtpPort"), "0");
-    set(screen.getByLabelText("smtpUser"), "me");
-    set(screen.getByLabelText("smtpPassword"), "pw");
-    set(screen.getByLabelText("smtpTo"), "to@x");
-    set(screen.getByLabelText("emailFrom"), "from@x");
+    set(screen.getByLabelText("SMTP server"), "smtp.x");
+    set(screen.getByLabelText("Port"), "0");
+    set(screen.getByLabelText("User name"), "me");
+    set(screen.getByLabelText("Password"), "pw");
+    set(screen.getByLabelText("Report recipient"), "to@x");
+    set(screen.getByLabelText("Sender address"), "from@x");
     expect(screen.getByText("Reports will be emailed when the nightly job runs.")).toBeInTheDocument();
     set(screen.getByLabelText("Admin IP allowlist (comma/CIDR, empty=all — applies to all admin API)"), "1.1.1.1,\n2.2.2.0/24");
     set(screen.getByLabelText("Portal IP allowlist (empty=open for remote softphones)"), "3.3.3.3");
@@ -507,16 +507,61 @@ describe("SettingsPage SSL, time and STUN", () => {
 });
 
 describe("SettingsPage security", () => {
-  it("shows the client IP and opens firewall exports", async () => {
+  it("shows the client IP and saves the firewall exports as files", async () => {
+    // Regression: the export opened in a new tab instead of being downloaded.
     const open = vi.fn();
     vi.stubGlobal("open", open);
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["rules"]) });
+    vi.stubGlobal("fetch", fetchMock);
+    const revoke = vi.fn();
+    Object.assign(URL, { createObjectURL: vi.fn(() => "blob:fw"), revokeObjectURL: revoke });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
     await ready();
     expect(await screen.findByText("203.0.113.9")).toBeInTheDocument();
     expect(screen.getByText(/fail2ban active/)).toBeInTheDocument();
     await ue().click(screen.getByRole("button", { name: "Download nftables" }));
+    await waitFor(() => expect(click).toHaveBeenCalledTimes(1));
     await ue().click(screen.getByRole("button", { name: "Download ufw script" }));
-    expect(open).toHaveBeenNthCalledWith(1, "/api/v1/admin/security/firewall-export?format=nftables", "_blank");
-    expect(open).toHaveBeenNthCalledWith(2, "/api/v1/admin/security/firewall-export?format=ufw", "_blank");
+    await waitFor(() => expect(click).toHaveBeenCalledTimes(2));
+    expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/v1/admin/security/firewall-export?format=nftables", { credentials: "include" });
+    expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/v1/admin/security/firewall-export?format=ufw", { credentials: "include" });
+    const [first, second] = click.mock.instances as unknown as HTMLAnchorElement[];
+    expect(first!.download).toBe("monosip-nftables.conf");
+    expect(first!.href).toBe("blob:fw");
+    expect(second!.download).toBe("monosip-ufw.sh");
+    expect(revoke).toHaveBeenCalledTimes(2);
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it("does not save a refused firewall export", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 403, statusText: "Forbidden" }));
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    await ready();
+    await ue().click(screen.getByRole("button", { name: "Download nftables" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("403 Forbidden"));
+    await ue().click(screen.getByRole("button", { name: "Download ufw script" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(2));
+    expect(click).not.toHaveBeenCalled();
+  });
+
+  it("says the ban list and the audit log could not be loaded, and retries them", async () => {
+    // Regression: a failed request looked like "No active bans" / "No audit events yet."
+    let down = true;
+    const answer = apiGet.getMockImplementation()!;
+    apiGet.mockImplementation(async (path: string) => {
+      if (down && (path === "/api/v1/admin/security/bans" || path === "/api/v1/admin/audit-log")) throw new Error("boom");
+      return answer(path);
+    });
+    await ready();
+    await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(2));
+    expect(screen.queryByText("No active bans")).toBeNull();
+    expect(screen.queryByText("No audit events yet.")).toBeNull();
+    down = false;
+    for (const alert of screen.getAllByRole("alert")) {
+      await ue().click(within(alert).getByRole("button", { name: "Try again" }));
+    }
+    expect(await screen.findByText("No active bans")).toBeInTheDocument();
+    expect(await screen.findByText("No audit events yet.")).toBeInTheDocument();
   });
 
   it("lists stored and in-memory bans, or the empty state", async () => {

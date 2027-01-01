@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  * only mocked boundary.
  */
 
-import { api } from "./api.js";
+import { api, onSessionLost, type ApiError } from "./api.js";
 
 function jsonRes(body: unknown, init: ResponseInit = {}) {
   return new Response(JSON.stringify(body), {
@@ -178,5 +178,61 @@ describe("error shape", () => {
     respond(jsonRes({ error: "boom" }, { status: 500 }));
 
     await expect(api.get("/api/v1/me")).rejects.toBeInstanceOf(Error);
+  });
+});
+
+describe("a refused request", () => {
+  afterEach(() => onSessionLost(null));
+
+  it("names the fields the server rejected, at most three", async () => {
+    respond(
+      jsonRes(
+        {
+          error: "Validation failed",
+          details: {
+            issues: [
+              { path: ["number"], message: "Too long" },
+              { path: ["members", 0, "extensionId"], message: "Invalid uuid" },
+              { message: "Bad body" },
+              { path: ["name"] },
+              { path: ["ignored"], message: "fourth" },
+            ],
+          },
+        },
+        { status: 400 },
+      ),
+    );
+    const err = (await api.post("/api/v1/admin/queues", {}).catch((e) => e)) as ApiError;
+    expect(err.message).toBe("Validation failed: number: Too long; members.0.extensionId: Invalid uuid; Bad body");
+    expect(err.status).toBe(400);
+    expect(err.issues).toHaveLength(5);
+  });
+
+  it("keeps the plain message when no field is named", async () => {
+    respond(jsonRes({ error: "Validation failed", details: { issues: [{}] } }, { status: 400 }));
+    const err = (await api.get("/x").catch((e) => e)) as ApiError;
+    expect(err.message).toBe("Validation failed");
+    respond(jsonRes({ error: "Nope", details: { issues: "not a list" } }, { status: 409 }));
+    expect(((await api.get("/x").catch((e) => e)) as ApiError).issues).toEqual([]);
+  });
+
+  it("reports a lost session once the login is gone, but not for a failed login itself", async () => {
+    const lost = vi.fn();
+    onSessionLost(lost);
+    respond(jsonRes({ error: "Unauthorized" }, { status: 401 }));
+    await api.get("/api/v1/admin/extensions").catch(() => undefined);
+    expect(lost).toHaveBeenCalledTimes(1);
+    respond(jsonRes({ error: "Invalid credentials" }, { status: 401 }));
+    await api.post("/api/v1/auth/login", {}).catch(() => undefined);
+    await api.post("/api/v1/admin/auth/login", {}).catch(() => undefined);
+    await api.get("/api/v1/auth/me").catch(() => undefined);
+    respond(jsonRes({ error: "Forbidden" }, { status: 403 }));
+    await api.get("/api/v1/admin/extensions").catch(() => undefined);
+    expect(lost).toHaveBeenCalledTimes(1);
+  });
+
+  it("does nothing on 401 when nobody listens", async () => {
+    respond(jsonRes({ error: "Unauthorized" }, { status: 401 }));
+    await expect(api.get("/api/v1/me")).rejects.toThrow("Unauthorized");
   });
 });

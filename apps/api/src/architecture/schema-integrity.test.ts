@@ -1,7 +1,7 @@
 /**
  * Static schema / migration integrity checks (no live DB required).
  */
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -65,6 +65,20 @@ describe("database schema integrity (static)", () => {
   });
 
 
+  it("newest-first lists have an index on their time column, in schema and migration", () => {
+    const sql0021 = readFileSync(join(ROOT, "apps/api/drizzle/0021_list_order_indexes.sql"), "utf8");
+    for (const name of [
+      "missed_calls_at_idx",
+      "audit_log_at_idx",
+      "recordings_created_idx",
+      "queue_events_at_idx",
+      "voicemails_extension_at_idx",
+    ]) {
+      expect(SCHEMA).toContain(`index("${name}")`);
+      expect(sql0021).toContain(`"${name}"`);
+    }
+  });
+
   it("documents intentional non-FK soft references on CDR", () => {
     // CDR must survive trunk/recording deletion for billing history.
     const cdrBlock = SCHEMA.slice(SCHEMA.indexOf("export const cdr = pgTable"));
@@ -98,20 +112,11 @@ describe("database schema integrity (static)", () => {
     expect(writers).not.toMatch(/deleteAt\s*:/);
   });
 
-  it("flags unused cdr.trunkId (column never written by app code)", () => {
+  it("cdr.trunkId is written by the call-record code", () => {
     expect(SCHEMA).toContain('trunkId: uuid("trunk_id")');
-    // outbound_routes.trunkIds (plural jsonb) is real; cdr.trunkId is not populated.
-    const apiSrc = ["routes", "lib", "asterisk", "jobs"]
-      .flatMap((dir) =>
-        readdirSync(join(ROOT, "apps/api/src", dir))
-          .filter((f) => f.endsWith(".ts") && !f.includes(".test."))
-          .map((f) => readFileSync(join(ROOT, "apps/api/src", dir, f), "utf8")),
-      )
-      .join("\n");
-    expect(apiSrc).not.toMatch(/\.set\(\{[^}]*trunkId\s*:/);
-    expect(apiSrc).not.toMatch(/insert\(cdr\)[\s\S]{0,200}trunkId\s*:/);
+    const writer = readFileSync(join(ROOT, "apps/api/src/lib/cdr-trunk.ts"), "utf8");
+    expect(writer).toMatch(/update\(cdr\)\s*\.set\(\{\s*trunkId\s*:/);
   });
-
 
   it("base migration FKs match schema cascade set", () => {
     for (const name of [

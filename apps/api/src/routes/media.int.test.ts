@@ -95,7 +95,7 @@ async function createPrompt(name = "Upload Prompt") {
     method: "POST",
     url: "/api/v1/admin/prompts",
     headers: H(),
-    payload: { name },
+    payload: { name, ttsText: "Hello" },
   });
   const id = (res.json() as { id: string }).id;
   createdPrompts.push(id);

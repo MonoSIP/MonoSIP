@@ -5,12 +5,25 @@ import { toast } from "sonner";
 import { api } from "../../lib/api";
 import { Button, ConfirmDialog, IconBtn, Modal, PageHeader, SectionCard, TextField, usePendingAction } from "../../components/ui";
 import { tr } from "../../i18n";
+import { LoadError, useConfirmDelete } from "../../components/feedback";
 
 type MohClass = { id: string; name: string; files: unknown };
+
+/**
+ * A refused conversion can come back as the converter's own log, with server
+ * paths and library versions. Only a short, plain sentence is shown as is.
+ */
+export function uploadErrorText(message: string): string {
+  const text = message.trim();
+  const first = text.split(/(?<=[.!?])\s+/)[0]!;
+  const technical = text.includes("\n") || /[\\/]|ffmpeg/i.test(first) || first.length > 120;
+  return !first || technical ? tr("This file is not usable audio") : first;
+}
 
 export function MohPage() {
   const qc = useQueryClient();
   const actions = usePendingAction();
+  const { confirmDelete, dialog: deleteDialog } = useConfirmDelete();
   const [name, setName] = useState("");
   const [formOpen, setFormOpen] = useState(false);
   const [openId, setOpenId] = useState<string | null>(null);
@@ -113,10 +126,11 @@ export function MohPage() {
       converted?: boolean;
     };
     if (!res.ok) throw new Error(body.error ?? res.statusText);
+    const stored = body.file ?? file.name;
     toast.success(
       body.converted
-        ? `Uploaded & converted to 8 kHz WAV: ${body.file}`
-        : `Uploaded ${body.file ?? file.name}`,
+        ? tr("Uploaded and converted to 8 kHz WAV: {{file}}", { file: stored })
+        : tr("Uploaded {{file}}", { file: stored }),
     );
     void qc.invalidateQueries({ queryKey: ["moh"] });
   }
@@ -188,6 +202,9 @@ export function MohPage() {
           </Button>
         }
       >
+        {list.isError ? (
+          <LoadError onRetry={() => void list.refetch()} />
+        ) : (
         <table className="table">
           <thead>
             <tr>
@@ -228,6 +245,7 @@ export function MohPage() {
             )}
           </tbody>
         </table>
+        )}
       </SectionCard>
       {list.data?.filter((m) => m.id === openId).map((m) => {
             const files = Array.isArray(m.files) ? (m.files as string[]) : [];
@@ -263,7 +281,7 @@ export function MohPage() {
                         e.target.value = "";
                         if (f) {
                           void actions.run(`upload:${m.id}`, () =>
-                            upload(m.id, f).catch((err) => toast.error((err as Error).message)),
+                            upload(m.id, f).catch((err) => toast.error(uploadErrorText((err as Error).message))),
                           );
                         }
                       }}
@@ -303,7 +321,7 @@ export function MohPage() {
                                 <div className="btn-icon-row">
                                   <IconBtn
                                     icon={playingThis ? Pause : Play}
-                                    label={playingThis ? "Pause" : "Play"}
+                                    label={playingThis ? tr("Pause playback") : tr("Play")}
                                     primary={playingThis}
                                     onClick={() => togglePlay(m.id, f)}
                                   />
@@ -312,7 +330,9 @@ export function MohPage() {
                                     label={tr("Delete")}
                                     danger
                                     pending={actions.isPending(`file:${m.id}:${f}`)}
-                                    onClick={() => void actions.run(`file:${m.id}:${f}`, () => removeFile(m.id, f, active))}
+                                    onClick={() =>
+                                      confirmDelete(f, () => actions.run(`file:${m.id}:${f}`, () => removeFile(m.id, f, active)))
+                                    }
                                   />
                                 </div>
                               </td>
@@ -367,6 +387,7 @@ export function MohPage() {
           if (pendingClass) removeClass.mutate(pendingClass);
         }}
       />
+      {deleteDialog}
     </div>
   );
 }

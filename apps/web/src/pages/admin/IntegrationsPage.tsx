@@ -4,7 +4,8 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { Copy, CircleHelp, KeyRound, Pencil, Trash2, Webhook, Globe } from "lucide-react";
 import { api } from "../../lib/api";
-import { DestPicker } from "../../components/DestPicker";
+import { DestPicker, destNeedsTarget } from "../../components/DestPicker";
+import { LoadError, useConfirmDelete } from "../../components/feedback";
 import { Button, Checkbox, IconBtn, Modal, PageHeader, SectionCard, TextAreaField, TextField, usePendingAction } from "../../components/ui";
 import i18n, { tr } from "../../i18n";
 
@@ -36,6 +37,36 @@ function listText(value: string): string[] {
     .split(/[\n,]/)
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+function isIpv6(addr: string): boolean {
+  if (!/^[0-9a-f:]+$/i.test(addr)) return false;
+  const halves = addr.split("::");
+  if (halves.length > 2) return false;
+  const groups = halves.flatMap((h) => (h ? h.split(":") : []));
+  if (groups.some((g) => !/^[0-9a-f]{1,4}$/i.test(g))) return false;
+  // "::" stands for at least one group of zeros.
+  return halves.length === 2 ? groups.length <= 7 : groups.length === 8;
+}
+
+/**
+ * An allowlist entry that is not an address never matches a caller, so a typo
+ * would lock the key out (or be read as "no restriction") without any sign.
+ */
+export function isIpOrCidr(value: string): boolean {
+  const [addr, prefix, ...rest] = value.split("/");
+  if (rest.length) return false;
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(addr);
+  if (prefix !== undefined && !(/^\d{1,3}$/.test(prefix) && Number(prefix) <= (v4 ? 32 : 128))) return false;
+  return v4 ? v4.slice(1).every((octet) => Number(octet) <= 255) : isIpv6(addr);
+}
+
+function isHttpUrl(value: string): boolean {
+  try {
+    return ["http:", "https:"].includes(new URL(value).protocol);
+  } catch {
+    return false;
+  }
 }
 
 function optionalLimit(value: string): number | null {
@@ -72,6 +103,11 @@ function KeyForm({
   const [expires, setExpires] = useState(toLocalInput(apiKey?.expiresAt));
 
   function payload() {
+    if (!name.trim()) throw new Error(tr("Key name: enter a name"));
+    const badIp = listText(ips).find((entry) => !isIpOrCidr(entry));
+    if (badIp !== undefined) {
+      throw new Error(tr("Allowed IPs: {{v0}} is not an IP address or CIDR range", { v0: badIp }));
+    }
     const callsPerMinute = optionalLimit(perMinute);
     const maxConcurrent = optionalLimit(concurrent);
     if (Number.isNaN(callsPerMinute) || Number.isNaN(maxConcurrent)) {
@@ -249,31 +285,159 @@ type Widget = {
   number: string;
   destType: string;
   destId: string | null;
-  allowedOrigins: string[];
-  browserCallEnabled: boolean;
-  callbackEnabled: boolean;
-  callbackPrefixes: string[];
+  allowedOrigins?: string[];
+  browserCallEnabled?: boolean;
+  callbackEnabled?: boolean;
+  callbackPrefixes?: string[];
   enabled: boolean;
-  buttonText: string;
+  buttonText?: string;
 };
+
+function embedCode(widget: Widget): string {
+  return `<script src="${window.location.origin}/widget.js" data-widget="${widget.publicKey}" async></script>`;
+}
+
+/**
+ * Create and edit share one form. It starts empty for a new widget: example
+ * values live in the placeholders, because a pre-filled field is saved as typed.
+ */
+function WidgetForm({ widget, onClose }: { widget: Widget | null; onClose: () => void }) {
+  const qc = useQueryClient();
+  const [name, setName] = useState(widget?.name ?? "");
+  const [number, setNumber] = useState(widget?.number ?? "");
+  const [destType, setDestType] = useState(widget?.destType ?? "queue");
+  const [destId, setDestId] = useState<string | null>(widget?.destId ?? null);
+  const [origins, setOrigins] = useState((widget?.allowedOrigins ?? []).join("\n"));
+  const [callback, setCallback] = useState(widget?.callbackEnabled ?? false);
+  const [prefixes, setPrefixes] = useState((widget?.callbackPrefixes ?? []).join(", "));
+  const [enabled, setEnabled] = useState(widget?.enabled ?? true);
+
+  function problem(): string | null {
+    if (!name.trim()) return tr("Name: enter a name for the widget");
+    if (!/^\d{2,20}$/.test(number)) return tr("Virtual DID: enter 2 to 20 digits");
+    if (destNeedsTarget(destType) && !destId) return tr("Target: choose where the calls go");
+    // Without prefixes the server refuses every call-back request.
+    if (callback && listText(prefixes).length === 0) return tr("Call-back prefixes: enter at least one prefix");
+    return null;
+  }
+
+  const save = useMutation({
+    mutationFn: () => {
+      const body = {
+        name: name.trim(),
+        number,
+        destType,
+        destId,
+        allowedOrigins: listText(origins),
+        callbackEnabled: callback,
+        callbackPrefixes: listText(prefixes),
+        enabled,
+      };
+      return widget
+        ? api.patch<Widget>(`/api/v1/admin/widgets/${widget.id}`, body)
+        : api.post<Widget>("/api/v1/admin/widgets", { ...body, browserCallEnabled: true });
+    },
+    onSuccess: (row) => {
+      toast.success(widget ? tr("Saved") : tr("Widget {{v0}} created", { v0: row.publicKey }));
+      onClose();
+      void qc.invalidateQueries({ queryKey: ["widgets"] });
+    },
+    onError: (e) => toast.error((e as Error).message),
+  });
+
+  return (
+    <form
+      className="grid gap-3 sm:grid-cols-2"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (save.isPending) return;
+        const error = problem();
+        if (error) toast.error(error);
+        else save.mutate();
+      }}
+    >
+      {widget ? (
+        <div className="sm:col-span-2">
+          <div className="mb-1 text-sm text-[var(--text-muted)]">{tr("Embed code")}</div>
+          <div className="flex items-start gap-2">
+            <code className="block min-w-0 flex-1 break-all rounded-lg bg-[var(--bg)] p-2 font-mono text-xs">
+              {embedCode(widget)}
+            </code>
+            <IconBtn
+              icon={Copy}
+              label={tr("Copy embed")}
+              onClick={() => {
+                void navigator.clipboard.writeText(embedCode(widget)).then(
+                  () => toast.success(tr("Embed code copied")),
+                  () => toast.error(tr("Copy failed")),
+                );
+              }}
+            />
+          </div>
+        </div>
+      ) : null}
+      <TextField
+        label={tr("Name")}
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+        placeholder={tr("Website")}
+        aria-required
+      />
+      <TextField
+        label={tr("Virtual DID")}
+        className="font-mono"
+        value={number}
+        onChange={(e) => setNumber(e.target.value.replace(/\D/g, ""))}
+        placeholder="7001"
+        inputMode="numeric"
+        aria-required
+      />
+      <div className="sm:col-span-2">
+        <DestPicker
+          destType={destType}
+          destId={destId}
+          onChange={(nextType, id) => {
+            setDestType(nextType);
+            setDestId(id);
+          }}
+        />
+      </div>
+      <TextAreaField
+        className="sm:col-span-2"
+        label={tr("Allowed websites")}
+        hint={tr("One host per line (www.example.com or *.example.com). Empty = any.")}
+        value={origins}
+        onChange={(e) => setOrigins(e.target.value)}
+      />
+      <Checkbox checked={callback} onCheckedChange={setCallback} label={tr("Enable call-back form")} />
+      <TextField
+        label={tr("Call-back prefixes")}
+        value={prefixes}
+        onChange={(e) => setPrefixes(e.target.value)}
+        disabled={!callback}
+        placeholder="05, 90"
+        hint={tr("Comma-separated. Only numbers starting with one of these are called back.")}
+      />
+      {widget ? (
+        <Checkbox className="sm:col-span-2" checked={enabled} onCheckedChange={setEnabled} label={tr("Enabled")} />
+      ) : null}
+      <Button variant="solid" className="sm:col-span-2" type="submit" pending={save.isPending}>
+        {widget ? tr("Save") : tr("Create widget")}
+      </Button>
+    </form>
+  );
+}
 
 export function IntegrationsPage() {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const actions = usePendingAction();
-  const [url, setUrl] = useState("https://example.com/webhook");
+  const { confirmDelete, dialog: deleteDialog } = useConfirmDelete();
+  const [url, setUrl] = useState("");
   const [editor, setEditor] = useState<ApiKey | "new" | null>(null);
   const [reveal, setReveal] = useState<IssuedKey | null>(null);
-  const [wName, setWName] = useState("Website");
-  const [wNumber, setWNumber] = useState("7001");
-  const [wDestType, setWDestType] = useState("queue");
-  const [wDestId, setWDestId] = useState<string | null>(null);
-  const [wOrigins, setWOrigins] = useState("");
-  const [wCallback, setWCallback] = useState(false);
-  const [wPrefixes, setWPrefixes] = useState("05");
   const [hookOpen, setHookOpen] = useState(false);
-  const [widgetOpen, setWidgetOpen] = useState(false);
-  const [widgetView, setWidgetView] = useState<Widget | null>(null);
+  const [widgetEditor, setWidgetEditor] = useState<Widget | "new" | null>(null);
 
   const webhooks = useQuery({
     queryKey: ["webhooks"],
@@ -289,46 +453,35 @@ export function IntegrationsPage() {
     queryFn: () => api.get<Widget[]>("/api/v1/admin/widgets"),
   });
 
-  const addWidget = useMutation({
-    mutationFn: () =>
-      api.post<Widget>("/api/v1/admin/widgets", {
-        name: wName,
-        number: wNumber,
-        destType: wDestType,
-        destId: wDestId,
-        allowedOrigins: wOrigins
-          .split(/[\n,]/)
-          .map((s) => s.trim())
-          .filter(Boolean),
-        browserCallEnabled: true,
-        callbackEnabled: wCallback,
-        callbackPrefixes: wPrefixes
-          .split(/[\n,]/)
-          .map((s) => s.trim())
-          .filter(Boolean),
-        enabled: true,
-      }),
-    onSuccess: (row) => {
-      toast.success(tr("Widget {{v0}} created", { v0: row.publicKey }));
-      setWidgetOpen(false);
-      void qc.invalidateQueries({ queryKey: ["widgets"] });
-    },
-    onError: (e) => toast.error((e as Error).message),
-  });
-
   const addHook = useMutation({
     mutationFn: () =>
       api.post("/api/v1/admin/webhooks", {
-        url,
+        url: url.trim(),
         events: ["call.ended", "call.missed"],
         active: true,
       }),
     onSuccess: () => {
+      toast.success(tr("Webhook created"));
       setHookOpen(false);
+      setUrl("");
       void qc.invalidateQueries({ queryKey: ["webhooks"] });
     },
     onError: (e) => toast.error((e as Error).message),
   });
+
+  /** Runs a confirmed delete: says what happened, and reloads the list either way. */
+  function remove(key: string, path: string, done: string, queryKey: string) {
+    return actions.run(key, async () => {
+      try {
+        await api.delete(path);
+        toast.success(done);
+      } catch (e) {
+        toast.error((e as Error).message);
+      }
+      // Also after a refusal: the row may already be gone on the server.
+      void qc.invalidateQueries({ queryKey: [queryKey] });
+    });
+  }
 
   return (
     <div className="space-y-6">
@@ -349,6 +502,9 @@ export function IntegrationsPage() {
           </Button>
         }
       >
+        {webhooks.isError ? (
+          <LoadError onRetry={() => void webhooks.refetch()} />
+        ) : (
         <table className="table">
           <thead>
             <tr>
@@ -375,7 +531,7 @@ export function IntegrationsPage() {
                               r.ok ? tr("Test OK ({{status}})", { status: r.status ?? "" }) : r.error ?? tr("Test failed"),
                             );
                           } catch (e) {
-                            toast.error(String(e));
+                            toast.error((e as Error).message);
                           }
                         })
                       }
@@ -388,15 +544,9 @@ export function IntegrationsPage() {
                       danger
                       pending={actions.isPending(`hook:${w.id}`)}
                       onClick={() =>
-                        void actions.run(`hook:${w.id}`, async () => {
-                          try {
-                            await api.delete(`/api/v1/admin/webhooks/${w.id}`);
-                            toast.success(tr("Webhook deleted"));
-                            void qc.invalidateQueries({ queryKey: ["webhooks"] });
-                          } catch (e) {
-                            toast.error(String(e));
-                          }
-                        })
+                        confirmDelete(tr("webhook {{v0}}", { v0: w.url }), () =>
+                          remove(`hook:${w.id}`, `/api/v1/admin/webhooks/${w.id}`, tr("Webhook deleted"), "webhooks"),
+                        )
                       }
                     />
                   </div>
@@ -405,13 +555,26 @@ export function IntegrationsPage() {
             ))}
           </tbody>
         </table>
+        )}
       </SectionCard>
-      <Modal open={hookOpen} onOpenChange={setHookOpen} title={tr("Webhooks")}>
+      <Modal
+        open={hookOpen}
+        onOpenChange={(open) => {
+          setHookOpen(open);
+          // The next webhook starts from an empty field, not from an abandoned draft.
+          if (!open) setUrl("");
+        }}
+        title={tr("Webhooks")}
+      >
         <form
           className="grid gap-3"
           onSubmit={(e) => {
             e.preventDefault();
             if (addHook.isPending) return;
+            if (!isHttpUrl(url.trim())) {
+              toast.error(tr("Webhook URL: enter an address that starts with http:// or https://"));
+              return;
+            }
             addHook.mutate();
           }}
         >
@@ -420,6 +583,9 @@ export function IntegrationsPage() {
             icon={Webhook}
             value={url}
             onChange={(e) => setUrl(e.target.value)}
+            placeholder="https://example.com/webhook"
+            inputMode="url"
+            aria-required
           />
           <Button variant="solid" type="submit" pending={addHook.isPending}>
             {t("common.create")}
@@ -432,7 +598,7 @@ export function IntegrationsPage() {
         tone="cyan"
         flush
         actions={
-          <Button type="button" variant="solid" onClick={() => setWidgetOpen(true)}>
+          <Button type="button" variant="solid" onClick={() => setWidgetEditor("new")}>
             {tr("Create widget")}
           </Button>
         }
@@ -440,6 +606,9 @@ export function IntegrationsPage() {
         <p className="px-4 pb-3 text-sm text-[var(--text-muted)]">
           {tr("Embed a “Call us” button on any site. Visitors talk over WebRTC or leave a number for call-back.")}
         </p>
+        {widgets.isError ? (
+          <LoadError onRetry={() => void widgets.refetch()} />
+        ) : (
         <table className="table">
           <thead>
             <tr>
@@ -452,27 +621,21 @@ export function IntegrationsPage() {
           <tbody>
             {(widgets.data ?? []).map((w) => (
               <tr key={w.id}>
-                <td>{w.name}{!w.enabled ? " (disabled)" : ""}</td>
+                <td>{w.enabled ? w.name : tr("{{v0}} (disabled)", { v0: w.name })}</td>
                 <td className="font-mono">{w.number}</td>
                 <td className="col-grow font-mono text-xs">{w.publicKey}</td>
                 <td className="col-actions">
                   <div className="btn-icon-row">
-                    <IconBtn icon={Pencil} label={tr("Edit")} onClick={() => setWidgetView(w)} />
+                    <IconBtn icon={Pencil} label={tr("Edit")} onClick={() => setWidgetEditor(w)} />
                     <IconBtn
                       icon={Trash2}
                       label={tr("Delete")}
                       danger
                       pending={actions.isPending(`widget:${w.id}`)}
                       onClick={() =>
-                        void actions.run(`widget:${w.id}`, async () => {
-                          try {
-                            await api.delete(`/api/v1/admin/widgets/${w.id}`);
-                            toast.message(tr("Widget deleted"));
-                            void qc.invalidateQueries({ queryKey: ["widgets"] });
-                          } catch (e) {
-                            toast.error(String(e));
-                          }
-                        })
+                        confirmDelete(tr("widget {{v0}}", { v0: w.name }), () =>
+                          remove(`widget:${w.id}`, `/api/v1/admin/widgets/${w.id}`, tr("Widget deleted"), "widgets"),
+                        )
                       }
                     />
                   </div>
@@ -481,78 +644,24 @@ export function IntegrationsPage() {
             ))}
           </tbody>
         </table>
+        )}
       </SectionCard>
-      <Modal open={widgetOpen} onOpenChange={setWidgetOpen} title={tr("Create widget")} maxWidth="44rem">
-        <form
-          className="grid gap-3 sm:grid-cols-2"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (addWidget.isPending) return;
-            addWidget.mutate();
-          }}
-        >
-          <TextField label={tr("Name")} value={wName} onChange={(e) => setWName(e.target.value)} required />
-          <TextField
-            label={tr("Virtual DID")}
-            value={wNumber}
-            onChange={(e) => setWNumber(e.target.value.replace(/\D/g, ""))}
-            required
+      <Modal
+        open={widgetEditor !== null}
+        onOpenChange={(open) => {
+          if (!open) setWidgetEditor(null);
+        }}
+        title={widgetEditor === null || widgetEditor === "new" ? tr("Create widget") : widgetEditor.name}
+        maxWidth="44rem"
+      >
+        {widgetEditor ? (
+          <WidgetForm
+            key={widgetEditor === "new" ? "new" : widgetEditor.id}
+            widget={widgetEditor === "new" ? null : widgetEditor}
+            onClose={() => setWidgetEditor(null)}
           />
-          <div className="sm:col-span-2">
-            <DestPicker
-              destType={wDestType}
-              destId={wDestId}
-              onChange={(t, id) => {
-                setWDestType(t);
-                setWDestId(id);
-              }}
-            />
-          </div>
-          <TextAreaField
-            className="sm:col-span-2"
-            label={tr("Allowed websites")}
-            hint={tr("One host per line (www.example.com or *.example.com). Empty = any.")}
-            value={wOrigins}
-            onChange={(e) => setWOrigins(e.target.value)}
-          />
-          <Checkbox checked={wCallback} onCheckedChange={setWCallback} label={tr("Enable call-back form")} />
-          <TextField
-            label={tr("Call-back prefixes")}
-            value={wPrefixes}
-            onChange={(e) => setWPrefixes(e.target.value)}
-            disabled={!wCallback}
-            hint="e.g. 05,90"
-          />
-          <Button variant="solid" className="sm:col-span-2" type="submit" pending={addWidget.isPending}>
-            {tr("Create widget")}
-          </Button>
-        </form>
+        ) : null}
       </Modal>
-      {widgetView ? (
-        <Modal open onOpenChange={(next) => { if (!next) setWidgetView(null); }} title={widgetView.name} maxWidth="44rem">
-          <p className="mb-2 text-sm text-[var(--text-muted)]">
-            {tr("· DID")} {widgetView.number}
-          </p>
-          <code className="block break-all rounded-lg bg-[var(--bg)] p-2 font-mono text-xs">
-            {`<script src="${window.location.origin}/widget.js" data-widget="${widgetView.publicKey}" async></script>`}
-          </code>
-          <IconBtn
-            className="mt-2"
-            icon={Copy}
-            label={tr("Copy embed")}
-            onClick={() => {
-              void navigator.clipboard
-                .writeText(
-                  `<script src="${window.location.origin}/widget.js" data-widget="${widgetView.publicKey}" async></script>`,
-                )
-                .then(
-                  () => toast.success(tr("Embed code copied")),
-                  () => toast.error(tr("Copy failed")),
-                );
-            }}
-          />
-        </Modal>
-      ) : null}
       <SectionCard
         title={tr("API keys")}
         icon={KeyRound}
@@ -574,6 +683,9 @@ export function IntegrationsPage() {
         <p className="px-4 pb-3 text-sm text-[var(--text-muted)]">
           {tr("Add as many keys as you need. Each one keeps its own permissions.")}
         </p>
+        {keys.isError ? (
+          <LoadError onRetry={() => void keys.refetch()} />
+        ) : (
         <div className="overflow-x-auto">
         <table className="table">
           <thead>
@@ -616,14 +728,15 @@ export function IntegrationsPage() {
                           pending={actions.isPending(`key:${k.id}`)}
                           onClick={() => {
                             if (actions.isPending(`key:${k.id}`)) return;
-                            if (editor !== "new" && editor?.id === k.id) setEditor(null);
-                            void actions.run(`key:${k.id}`, async () => {
-                              try {
-                                await api.delete(`/api/v1/admin/api-keys/${k.id}`);
-                                void qc.invalidateQueries({ queryKey: ["api-keys"] });
-                              } catch (e) {
-                                toast.error(String(e));
-                              }
+                            confirmDelete(tr("API key {{v0}}", { v0: k.name }), () => {
+                              // A form left open on the revoked key would save into nothing.
+                              setEditor((cur) => (cur !== null && cur !== "new" && cur.id === k.id ? null : cur));
+                              return remove(
+                                `key:${k.id}`,
+                                `/api/v1/admin/api-keys/${k.id}`,
+                                tr("API key revoked"),
+                                "api-keys",
+                              );
                             });
                           }}
                         />
@@ -636,6 +749,7 @@ export function IntegrationsPage() {
           </tbody>
         </table>
         </div>
+        )}
       </SectionCard>
       <Modal
         open={editor !== null || reveal !== null}
@@ -674,6 +788,7 @@ export function IntegrationsPage() {
           />
         ) : null}
       </Modal>
+      {deleteDialog}
     </div>
   );
 }

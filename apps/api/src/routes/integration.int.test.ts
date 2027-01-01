@@ -15,12 +15,13 @@ import {
   cdr,
   extensions,
   inboundRoutes,
+  recordingAccessLog,
   recordings,
   trunks,
 } from "../db/schema.js";
 import { hashToken } from "../lib/crypto.js";
 import { ari } from "../asterisk/ari.js";
-import { integrationRoutes } from "./integration.js";
+import { __resetOriginateTrackingForTests, integrationRoutes } from "./integration.js";
 
 let app: FastifyInstance;
 let dir: string;
@@ -92,6 +93,7 @@ beforeAll(async () => {
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  __resetOriginateTrackingForTests();
   if (blIds.length) await db.delete(blacklist).where(inArray(blacklist.id, blIds.splice(0)));
   if (recIds.length) await db.delete(recordings).where(inArray(recordings.id, recIds.splice(0)));
   if (cdrIds.length) await db.delete(cdr).where(inArray(cdr.callId, cdrIds.splice(0)));
@@ -208,8 +210,13 @@ describe("GET /api/v1/ext/cdr", () => {
     const to = new Date(base + 120_000).toISOString();
     expect(await by(`from=${from}&to=${to}&direction=outbound`)).toEqual([`c3-${t}`, `c2-${t}`]);
     expect(await by(`from=${from}&to=${to}&disposition=ANSWERED`)).toEqual([`c3-${t}`, `c1-${t}`]);
-    // Unparseable dates are ignored rather than failing the request.
-    expect(await by(`callId=c1-${t}&from=junk&to=junk&cursor=junk`)).toEqual([`c1-${t}`]);
+  });
+
+  it.each(["from", "to", "cursor"])("400 for an unparseable %s instead of unfiltered rows", async (name) => {
+    const { headers } = await makeKey({ permissions: ["cdr"] });
+    const res = await get(`/api/v1/ext/cdr?${name}=garbage`, headers);
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toEqual({ error: `Invalid ${name}: expected an ISO 8601 date-time` });
   });
 
   it("pages newest-first with limit + cursor and never repeats the boundary row", async () => {
@@ -356,6 +363,18 @@ describe("GET /api/v1/ext/recordings/:id/stream", () => {
     expect(res.body).toBe("RIFF-test-audio");
   });
 
+  it("writes the play to the recording access log under the API key", async () => {
+    const { row: key, headers } = await makeKey({ permissions: ["recordings"] });
+    const file = path.join(dir, `r-${tag()}.wav`);
+    writeFileSync(file, Buffer.from("RIFF-test-audio"));
+    const [rec] = await db.insert(recordings).values({ callId: `rec-${tag()}`, filePath: file }).returning();
+    recIds.push(rec.id);
+    await get(`/api/v1/ext/recordings/${rec.id}/stream`, headers);
+    const log = await db.select().from(recordingAccessLog).where(eq(recordingAccessLog.recordingId, rec.id));
+    expect(log).toHaveLength(1);
+    expect(log[0]).toMatchObject({ actorType: "api_key", actorId: key.id, action: "stream" });
+  });
+
   it("404 when the row or the file is missing; 400 (not 500) for a malformed id", async () => {
     const { headers } = await makeKey({ permissions: ["recordings"] });
     const [rec] = await db
@@ -374,17 +393,30 @@ describe("GET /api/v1/ext/recordings/:id/stream", () => {
 });
 
 describe("POST /api/v1/ext/calls/originate", () => {
-  it("originates from the extension with its outbound CLI", async () => {
-    const { headers } = await makeKey({ permissions: ["originate"] });
-    const number = `6${String(Date.now()).slice(-6)}`;
+  async function desk(over: Partial<typeof extensions.$inferInsert> = {}) {
+    const number = `6${String(Date.now()).slice(-6)}${seq++}`;
     const [ext] = await db
       .insert(extensions)
-      .values({ number, name: "Desk", sipSecretEnc: "enc", outboundCli: "902120000000" })
+      .values({ number, name: "Desk", sipSecretEnc: "enc", ...over })
       .returning();
     extIds.push(ext.id);
-    vi.spyOn(ari, "originateEndpointForExtension").mockResolvedValue(`PJSIP/${number}`);
-    const orig = vi.spyOn(ari, "originate").mockResolvedValue({ id: "chan-1" } as never);
-    const res = await post("/api/v1/ext/calls/originate", headers, { extension: number, number: "1234" });
+    return number;
+  }
+  /** The extension has a phone registered and Asterisk accepts the call. */
+  function online(result: unknown = { id: "chan-1" }) {
+    vi.spyOn(ari, "endpointState").mockResolvedValue({ online: true, busy: false });
+    vi.spyOn(ari, "originateEndpointForExtension").mockImplementation(async (n) => `PJSIP/${n}`);
+    vi.spyOn(ari, "subscribeChannel").mockResolvedValue(undefined);
+    return vi.spyOn(ari, "originate").mockResolvedValue(result as never);
+  }
+  const call = (headers: Record<string, string>, extension: string, number: string, callerId?: string) =>
+    post("/api/v1/ext/calls/originate", headers, { extension, number, callerId });
+
+  it("originates from the extension with its outbound CLI", async () => {
+    const { headers } = await makeKey({ permissions: ["originate"] });
+    const number = await desk({ outboundCli: "902120000000" });
+    const orig = online();
+    const res = await call(headers, number, "1234");
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ ok: true, result: { id: "chan-1" } });
     expect(orig).toHaveBeenCalledWith({
@@ -396,26 +428,136 @@ describe("POST /api/v1/ext/calls/originate", () => {
 
   it("uses the caller-supplied CLI, or none when the extension has no outbound CLI", async () => {
     const { headers } = await makeKey({ permissions: ["originate"] });
-    vi.spyOn(ari, "originateEndpointForExtension").mockResolvedValue("PJSIP/x");
-    const orig = vi.spyOn(ari, "originate").mockResolvedValue({} as never);
-    await post("/api/v1/ext/calls/originate", headers, { extension: "nobody", number: "1234", callerId: "Me <1>" });
-    expect(orig).toHaveBeenLastCalledWith({ endpoint: "PJSIP/x", extension: "1234", callerId: "Me <1>" });
-    await post("/api/v1/ext/calls/originate", headers, { extension: "nobody", number: "1234" });
-    expect(orig).toHaveBeenLastCalledWith({ endpoint: "PJSIP/x", extension: "1234", callerId: undefined });
+    const plain = await desk();
+    const orig = online({});
+    await call(headers, plain, "1234", "Me <1>");
+    expect(orig).toHaveBeenLastCalledWith({ endpoint: `PJSIP/${plain}`, extension: "1234", callerId: "Me <1>" });
+    await call(headers, plain, "1234");
+    expect(orig).toHaveBeenLastCalledWith({ endpoint: `PJSIP/${plain}`, extension: "1234", callerId: undefined });
 
-    // An extension with a name falls back to its number in the CLI display name.
-    const number = `6${String(Date.now()).slice(-6)}`;
-    const [ext] = await db
-      .insert(extensions)
-      .values({ number, name: "", sipSecretEnc: "enc", outboundCli: "902120000001" })
-      .returning();
-    extIds.push(ext.id);
-    await post("/api/v1/ext/calls/originate", headers, { extension: number, number: "1234" });
+    // An extension without a name falls back to its number in the CLI display name.
+    const unnamed = await desk({ name: "", outboundCli: "902120000001" });
+    await call(headers, unnamed, "1234");
     expect(orig).toHaveBeenLastCalledWith({
-      endpoint: "PJSIP/x",
+      endpoint: `PJSIP/${unnamed}`,
       extension: "1234",
-      callerId: `${number} <902120000001>`,
+      callerId: `${unnamed} <902120000001>`,
     });
+  });
+
+  it("404 for an unknown extension and 409 for one with no phone registered, never a 500", async () => {
+    const { headers } = await makeKey({ permissions: ["originate"] });
+    const orig = vi.spyOn(ari, "originate").mockResolvedValue({} as never);
+    const unknown = await call(headers, "nobody", "1234");
+    expect(unknown.statusCode).toBe(404);
+    expect(unknown.json()).toEqual({ error: "Unknown extension" });
+
+    const number = await desk();
+    vi.spyOn(ari, "endpointState").mockResolvedValue({ online: false, busy: false });
+    const offline = await call(headers, number, "1234");
+    expect(offline.statusCode).toBe(409);
+    expect(offline.json()).toEqual({ error: "Extension is not registered" });
+    expect(orig).not.toHaveBeenCalled();
+  });
+
+  it("502 with a reason when Asterisk refuses the call", async () => {
+    const { headers } = await makeKey({ permissions: ["originate"], callsPerMinute: 1 });
+    const number = await desk();
+    online().mockRejectedValue(new Error("Originate failed: Allocation failed"));
+    const res = await call(headers, number, "1234");
+    expect(res.statusCode).toBe(502);
+    expect(res.json()).toEqual({ error: "The PBX could not place the call" });
+    // A call that was never placed does not use up the key's budget.
+    online();
+    expect((await call(headers, number, "1234")).statusCode).toBe(200);
+  });
+
+  it("the key's number prefixes fence external numbers; extensions stay reachable", async () => {
+    const { headers } = await makeKey({ permissions: ["originate"], prefixes: ["0212"] });
+    const number = await desk();
+    const other = await shortExt();
+    const orig = online();
+    const refused = await call(headers, number, "905559990000");
+    expect(refused.statusCode).toBe(403);
+    expect(refused.json()).toEqual({ error: "Number prefix not allowed" });
+    expect(orig).not.toHaveBeenCalled();
+    expect((await call(headers, number, "02125550000")).statusCode).toBe(200);
+    expect((await call(headers, number, other)).statusCode).toBe(200);
+    // A short number that is not an extension is an external number like any other.
+    expect((await call(headers, number, "39999")).statusCode).toBe(403);
+  });
+
+  async function shortExt() {
+    const number = String(40000 + Math.floor(Math.random() * 9999));
+    const [ext] = await db.insert(extensions).values({ number, name: "Peer", sipSecretEnc: "enc" }).returning();
+    extIds.push(ext.id);
+    return number;
+  }
+
+  it("the key's per-minute cap counts originate calls and announce calls together", async () => {
+    const { row: key, headers } = await makeKey({ permissions: ["originate"], callsPerMinute: 2 });
+    const number = await desk();
+    online({});
+    expect((await call(headers, number, "1234")).statusCode).toBe(200);
+    await db.insert(announceCalls).values({
+      apiKeyId: key.id,
+      number: "1234",
+      text: "x",
+      language: "en",
+      voice: "female",
+      resultMode: "played",
+      status: "done",
+      outcome: "success",
+    });
+    const third = await call(headers, number, "1234");
+    expect(third.statusCode).toBe(429);
+    expect(third.json()).toEqual({ error: "Rate limit" });
+
+    // The window is one minute: older calls no longer count.
+    await db.delete(announceCalls).where(eq(announceCalls.apiKeyId, key.id));
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now + 61_000);
+    expect((await call(headers, number, "1234")).statusCode).toBe(200);
+  });
+
+  it("the key's concurrent cap counts originated calls until their channel ends", async () => {
+    const { row: key, headers } = await makeKey({ permissions: ["originate"], maxConcurrent: 1 });
+    const number = await desk();
+    online({ id: "chan-live-1" });
+    expect((await call(headers, number, "1234")).statusCode).toBe(200);
+    expect(ari.subscribeChannel).toHaveBeenCalledWith("monosip-outbound", "chan-live-1");
+    const busy = await call(headers, number, "1234");
+    expect(busy.statusCode).toBe(429);
+
+    ari.emit("channelDestroyed", "some-other-channel", 16);
+    expect((await call(headers, number, "1234")).statusCode).toBe(429);
+    ari.emit("channelDestroyed", "chan-live-1", 16);
+    online({ id: "chan-live-2" });
+    expect((await call(headers, number, "1234")).statusCode).toBe(200);
+
+    // An announce call in progress holds the slot as well.
+    ari.emit("channelDestroyed", "chan-live-2", 16);
+    await db.insert(announceCalls).values({
+      apiKeyId: key.id,
+      number: "1234",
+      text: "x",
+      language: "en",
+      voice: "female",
+      resultMode: "played",
+      status: "answered",
+    });
+    expect((await call(headers, number, "1234")).statusCode).toBe(429);
+  });
+
+  it("a channel whose end was never reported stops holding the slot after four hours", async () => {
+    const { headers } = await makeKey({ permissions: ["originate"], maxConcurrent: 1 });
+    const number = await desk();
+    online({ id: "chan-lost" });
+    const now = Date.now();
+    expect((await call(headers, number, "1234")).statusCode).toBe(200);
+    expect((await call(headers, number, "1234")).statusCode).toBe(429);
+    vi.spyOn(Date, "now").mockReturnValue(now + 4 * 3600_000 + 1000);
+    expect((await call(headers, number, "1234")).statusCode).toBe(200);
   });
 
   it("403 for a blacklisted number and for a policy refusal; 400 for a bad number", async () => {
@@ -574,6 +716,9 @@ describe("announce calls", () => {
     expect(res.statusCode).toBe(200);
     expect(res.headers["content-type"]).toBe("audio/ogg");
     expect(res.body).toBe("OggS-audio");
+    const log = await db.select().from(recordingAccessLog).where(eq(recordingAccessLog.recordingId, rec.id));
+    expect(log).toHaveLength(1);
+    expect(log[0]).toMatchObject({ actorType: "api_key", actorId: key.id, action: "stream" });
 
     expect((await get(`/api/v1/ext/calls/${noRec.id}/recording`, headers)).statusCode).toBe(404);
     expect((await get(`/api/v1/ext/calls/${ghost.id}/recording`, headers)).statusCode).toBe(404);

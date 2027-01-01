@@ -84,6 +84,21 @@ describe("API keys with JSON null columns", () => {
     const res = await app.inject({ method: "GET", url: "/api/v1/ext/cdr?limit=1", headers, remoteAddress: nextIp() });
     expect(res.statusCode).toBe(200);
   });
+
+  it("null number prefixes mean no destination restriction", async () => {
+    const { row, headers } = await makeKey();
+    await db.update(apiKeys).set({ prefixes: sql`'null'::jsonb` }).where(eq(apiKeys.id, row.id));
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/ext/calls/originate",
+      headers,
+      payload: { extension: "no-such-extension", number: "905559990000" },
+      remoteAddress: nextIp(),
+    });
+    // Past the prefix check: the request fails on the extension, not the number.
+    expect(res.statusCode).toBe(404);
+    expect(res.json()).toEqual({ error: "Unknown extension" });
+  });
 });
 
 describe("originate before Settings were ever saved", () => {

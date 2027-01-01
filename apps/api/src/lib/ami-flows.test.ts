@@ -106,12 +106,40 @@ describe("amiAction", () => {
     expect(events.at(-1)?.EventList).toBe("Complete");
   });
 
-  it("other actions resolve with what arrived after a short wait", async () => {
+  it("a single-reply action ends with its reply, not after a fixed wait", async () => {
     script = (b) => loginOk(b) ?? [blk({ Response: "Success", Message: "ok" })];
     const t = Date.now();
     const events = await amiAction({ Action: "Command", Command: "core show uptime" });
-    expect(Date.now() - t).toBeGreaterThanOrEqual(1500);
+    // Every database write to Asterisk used to take 1.7 s here.
+    expect(Date.now() - t).toBeLessThan(150);
     expect(events).toHaveLength(2);
+  });
+
+  it("a list action waits for the end of its list", async () => {
+    script = (b) =>
+      loginOk(b) ?? [
+        blk({ Response: "Success", EventList: "start" }),
+        blk({ Event: "QueueParams", Queue: "300" }),
+        blk({ Event: "QueueStatusComplete", EventList: "Complete" }),
+      ];
+    const events = await amiAction({ Action: "QueueStatus", Queue: "300" });
+    expect(events.map((e) => e.Event ?? e.Response)).toEqual(["Success", "Success", "QueueParams", "QueueStatusComplete"]);
+  });
+
+  it("sends the action anyway when the login is never acknowledged, once", async () => {
+    // The late login reply must not be taken for the action's reply.
+    script = (b) => (b.Action === "Login" ? null : [blk({ Response: "Success", Message: "login, late" }), blk({ Response: "Success", Message: "done" })]);
+    const events = await amiAction({ Action: "DBPut", Family: "f", Key: "k", Val: "1" });
+    expect(received.filter((r) => r.includes("Action: DBPut"))).toHaveLength(1);
+    expect(events.map((e) => e.Message)).toEqual(["login, late", "done"]);
+  });
+
+  it("hands back what arrived when a reply is never closed", async () => {
+    script = (b) => loginOk(b) ?? [blk({ Response: "Success", EventList: "start" }), blk({ Event: "QueueParams" })];
+    const t = Date.now();
+    const events = await amiAction({ Action: "QueueStatus", Queue: "300" });
+    expect(Date.now() - t).toBeGreaterThanOrEqual(1400);
+    expect(events).toHaveLength(3);
   }, 8000);
 
   it("times out when AMI never completes the list", async () => {
@@ -167,6 +195,18 @@ describe("fetchTrunkEndpointStatus", () => {
       ];
     };
     expect(await fetchTrunkEndpointStatus("t3")).toEqual({ status: "registered", latencyMs: 23 });
+  });
+
+  it("reports no round-trip time for an unreachable contact instead of NaN", async () => {
+    script = (b) => {
+      if (b.Action === "Login") return [blk({ Response: "Success" })];
+      if (b.Action === "PJSIPShowRegistrationsOutbound") return [blk({ EventList: "Complete" })];
+      return [
+        blk({ Event: "ContactStatusDetail", Status: "Unreachable", RoundtripUsec: "N/A" }),
+        blk({ Event: "EndpointDetailComplete", EventList: "Complete" }),
+      ];
+    };
+    expect(await fetchTrunkEndpointStatus("t3")).toEqual({ status: "unreachable", latencyMs: null });
   });
 
   it("uses the device state, then any DeviceState, then the response message", async () => {

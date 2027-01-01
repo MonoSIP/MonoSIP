@@ -58,3 +58,12 @@ describe("queueVoiceLanguages", () => {
     expect(queueVoiceLanguages("tr", "female")).toEqual([]);
   });
 });
+
+describe("a stored voice that is not one of ours", () => {
+  it("is treated as the base voice, even when it names an Object.prototype member", () => {
+    for (const voice of ["constructor", "toString", "__proto__", "nope"]) {
+      expect(queueSoundLanguage("tr", voice)).toBe("tr");
+      expect(queueVoiceLanguages(voice, "en")).toEqual(queueVoiceLanguages(null, "en"));
+    }
+  });
+});

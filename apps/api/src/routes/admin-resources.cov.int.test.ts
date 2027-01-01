@@ -165,6 +165,7 @@ afterAll(async () => {
   await db.delete(settings);
   if (settingsSnapshot.length) await db.insert(settings).values(settingsSnapshot);
   rmSync(tmpRoot, { recursive: true, force: true });
+  for (const f of mediaFiles) rmSync(f, { force: true });
   await app.close();
   await closeDb();
 });
@@ -264,6 +265,17 @@ function wav(seconds: number): Buffer {
   h.writeUInt32LE(data.length, 40);
   return Buffer.concat([h, data]);
 }
+
+const mediaFiles: string[] = [];
+/** A file inside one of the media directories the dialplan hooks accept paths from. */
+function mediaFile(root: string, rel: string, buf: Buffer): string {
+  const p = path.join(root, rel);
+  mkdirSync(path.dirname(p), { recursive: true });
+  writeFileSync(p, buf);
+  mediaFiles.push(p);
+  return p;
+}
+const recFile = (rel: string, buf: Buffer) => mediaFile(config.recordingsDir, rel, buf);
 
 function tmpFile(rel: string, buf: Buffer | string): string {
   const p = path.join(tmpRoot, rel);
@@ -482,7 +494,7 @@ describe("POST /internal/recording edge cases", () => {
   it("stores a file already under /data/recordings/ at its own path", async () => {
     const callId = uniq("cov-rec-data");
     created.callIds.push(callId);
-    const file = tmpFile(`data/recordings/${callId}.wav`, wav(3));
+    const file = recFile(`data/recordings/${callId}.wav`, wav(3));
     const res = await internal("/api/v1/internal/recording", { callId, file });
     expect(res.statusCode).toBe(200);
     const [rec] = await db.select().from(recordings).where(eq(recordings.callId, callId));
@@ -495,12 +507,12 @@ describe("POST /internal/recording edge cases", () => {
     const callId = uniq("cov-rec-drop");
     created.callIds.push(callId);
     await internal("/api/v1/internal/cdr", { callId, caller: "100", callee: "101", disposition: "ANSWERED", billsec: 3 });
-    const first = tmpFile(`data/recordings/${callId}-a.wav`, wav(3));
+    const first = recFile(`data/recordings/${callId}-a.wav`, wav(3));
     expect((await internal("/api/v1/internal/recording", { callId, file: first })).statusCode).toBe(200);
     const [before] = await db.select().from(cdr).where(eq(cdr.callId, callId));
     expect(before.recordingId).not.toBeNull();
 
-    const second = tmpFile(`data/recordings/${callId}-b.wav`, wav(3));
+    const second = recFile(`data/recordings/${callId}-b.wav`, wav(3));
     const res = await internal("/api/v1/internal/recording", { callId, file: second, duration: 0 });
     expect(res.json()).toEqual({ ok: true, discarded: true, reason: "short_or_unanswered" });
     expect(existsSync(second)).toBe(false);
@@ -513,7 +525,7 @@ describe("POST /internal/recording edge cases", () => {
     quietConsole();
     const callId = uniq("cov-rec-stat");
     created.callIds.push(callId);
-    const file = tmpFile(`spool/${callId}.wav`, wav(3));
+    const file = recFile(`spool/${callId}.wav`, wav(3));
     m.fs.statFail.add(file);
     const res = await internal("/api/v1/internal/recording", { callId, file });
     expect(res.json()).toMatchObject({ ok: true, discarded: true });
@@ -565,7 +577,8 @@ describe("POST /internal/missed e-mail", () => {
 });
 
 describe("POST /internal/voicemail", () => {
-  const vmFile = (suffix: string) => tmpFile(`vm/${extNumber}-${Date.now()}.${suffix}.wav`, wav(0.5));
+  const vmFile = (suffix: string) =>
+    mediaFile(path.join(config.asterisk.configDir, "voicemail"), `${extNumber}-${Date.now()}.${suffix}.wav`, wav(0.5));
 
   it("mails the extension owner with the recording attached", async () => {
     await db.update(extensions).set({ email: "owner@test.local" }).where(eq(extensions.id, fx.extensionId));
@@ -692,7 +705,7 @@ it("GET /schedules/:id/status evaluates the schedule", async () => {
   const open = await req("GET", `/api/v1/admin/schedules/${s.id}/status`);
   expect(open.json()).toMatchObject({ status: "open" });
   expect(Number.isNaN(Date.parse(open.json().at))).toBe(false);
-  expect((await req("GET", `/api/v1/admin/schedules/${UNKNOWN}/status`)).json().status).toBe("closed");
+  expect((await req("GET", `/api/v1/admin/schedules/${UNKNOWN}/status`)).statusCode).toBe(404);
 });
 
 // ------------------------------------------------------------------ settings / system

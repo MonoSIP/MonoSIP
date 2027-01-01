@@ -161,36 +161,13 @@ describe("setMute / muted", () => {
 });
 
 describe("setHold / onHold", () => {
-  it("delegates to the session handler when available", async () => {
-    const sp = new Softphone();
-    const hold = vi.fn(async () => {});
-    (sp as unknown as { session: unknown }).session = fakeSession(SessionState.Established, {
-      sessionDescriptionHandler: { hold },
-    });
-
-    await sp.setHold(true);
-    expect(sp.onHold).toBe(true);
-    expect(hold).toHaveBeenCalledWith(true);
-  });
-
-  it("falls back to disabling senders when the handler has no hold()", async () => {
-    const sp = new Softphone();
-    const track = { kind: "audio", enabled: true };
-    const peerConnection = { getSenders: () => [{ track }] };
-    (sp as unknown as { session: unknown }).session = fakeSession(SessionState.Established, {
-      sessionDescriptionHandler: { peerConnection },
-    });
-
-    await sp.setHold(true);
-    expect(sp.onHold).toBe(true);
-    expect(track.enabled).toBe(false);
-  });
-
   it("is a no-op unless the call is established", async () => {
     const sp = new Softphone();
-    (sp as unknown as { session: unknown }).session = fakeSession(SessionState.Terminated);
+    const invite = vi.fn();
+    (sp as unknown as { session: unknown }).session = fakeSession(SessionState.Terminated, { invite });
     await sp.setHold(true);
     expect(sp.onHold).toBe(false);
+    expect(invite).not.toHaveBeenCalled();
   });
 });
 

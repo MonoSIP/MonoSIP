@@ -166,3 +166,43 @@ describe("GET /ws teardown", () => {
     expect(listenerSnapshot()).toEqual(baseline);
   });
 });
+
+describe("GET /ws origin", () => {
+  let url: string;
+
+  beforeEach(async () => {
+    url = await startServer();
+  });
+
+  afterEach(async () => {
+    if (app) await app.close();
+  });
+
+  /** Resolves "open" or the HTTP status the handshake was refused with. */
+  const handshake = (origin?: string) =>
+    new Promise<"open" | number>((resolve, reject) => {
+      const client = new WebSocket(url, origin ? { origin } : {});
+      client.once("open", () => {
+        client.close();
+        resolve("open");
+      });
+      client.once("unexpected-response", (_req, res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      });
+      client.once("error", reject);
+    });
+
+  it("refuses the handshake from a foreign origin", async () => {
+    deferAuth(EXT_ACTOR)();
+    expect(await handshake("https://evil.example")).toBe(403);
+    expect(await handshake("not a url")).toBe(403);
+  });
+
+  it("accepts its own origins and clients that send none", async () => {
+    deferAuth(EXT_ACTOR)();
+    expect(await handshake("http://localhost:5173")).toBe("open");
+    expect(await handshake("http://192.168.1.20")).toBe("open");
+    expect(await handshake()).toBe("open");
+  });
+});

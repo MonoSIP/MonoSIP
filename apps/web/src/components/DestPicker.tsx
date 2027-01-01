@@ -15,6 +15,20 @@ const DEST_TYPES = [
   { value: "hangup", label: "Hangup" },
 ] as const;
 
+/** Every type but Hangup sends the call to something the user has to pick. */
+export function destNeedsTarget(destType: string | null | undefined): boolean {
+  return Boolean(destType) && destType !== "hangup";
+}
+
+/** Readable, translated name of a stored destination type; an unknown type is shown as stored. */
+export function destTypeLabel(destType: string | null | undefined): string {
+  if (!destType) return "—";
+  const known = DEST_TYPES.find((d) => d.value === destType);
+  return known ? tr(known.label) : destType;
+}
+
+type Numbered = { id: string; number: string; name: string };
+
 type Props = {
   destType: string;
   destId: string | null;
@@ -26,18 +40,18 @@ export function DestPicker({ destType, destId, onChange, className }: Props) {
   const exts = useQuery({
     queryKey: ["extensions"],
     queryFn: () =>
-      api.get<Array<{ id: string; number: string; name: string }>>("/api/v1/admin/extensions"),
+      api.get<Numbered[]>("/api/v1/admin/extensions"),
     enabled: destType === "extension" || destType === "voicemail",
   });
   const queues = useQuery({
     queryKey: ["queues"],
-    queryFn: () => api.get<Array<{ id: string; number: string; name: string }>>("/api/v1/admin/queues"),
+    queryFn: () => api.get<Numbered[]>("/api/v1/admin/queues"),
     enabled: destType === "queue",
   });
   const rings = useQuery({
     queryKey: ["ring-groups"],
     queryFn: () =>
-      api.get<Array<{ id: string; number: string; name: string }>>("/api/v1/admin/ring-groups"),
+      api.get<Numbered[]>("/api/v1/admin/ring-groups"),
     enabled: destType === "ring_group",
   });
   const flows = useQuery({
@@ -51,19 +65,19 @@ export function DestPicker({ destType, destId, onChange, className }: Props) {
     enabled: destType === "schedule",
   });
 
-  const options: Array<{ value: string; label: string }> = (() => {
-    if (destType === "extension" || destType === "voicemail") {
-      return (exts.data ?? []).map((e) => ({
-        value: e.number,
-        label: `${e.number} — ${e.name}`,
-      }));
-    }
-    if (destType === "queue") {
-      return (queues.data ?? []).map((q) => ({ value: q.number, label: `${q.number} — ${q.name}` }));
-    }
-    if (destType === "ring_group") {
-      return (rings.data ?? []).map((r) => ({ value: r.number, label: `${r.number} — ${r.name}` }));
-    }
+  // A target of these types is stored either as the object's number or as its row
+  // id (seeded and imported data use the id). The option takes whichever form is
+  // stored, so the row shows as selected and is written back unchanged.
+  const numbered = (rows: Numbered[] | undefined) =>
+    (rows ?? []).map((r) => ({
+      value: destId === r.id ? r.id : r.number,
+      label: `${r.number} — ${r.name}`,
+    }));
+
+  const known: Array<{ value: string; label: string }> = (() => {
+    if (destType === "extension" || destType === "voicemail") return numbered(exts.data);
+    if (destType === "queue") return numbered(queues.data);
+    if (destType === "ring_group") return numbered(rings.data);
     if (destType === "flow") {
       return (flows.data ?? []).map((f) => ({ value: f.id, label: f.name }));
     }
@@ -72,8 +86,14 @@ export function DestPicker({ destType, destId, onChange, className }: Props) {
     }
     return [];
   })();
+  // A stored target that is not in the list (its object was deleted) still has to
+  // be visible: an empty select would hide that the destination points nowhere.
+  const options =
+    known.length > 0 && destId && !known.some((o) => o.value === destId)
+      ? [...known, { value: destId, label: tr("{{v0}} (not found)", { v0: destId }) }]
+      : known;
 
-  const needsId = destType !== "hangup";
+  const needsId = destNeedsTarget(destType);
   const useSelect = options.length > 0 && destType !== "external";
 
   return (
@@ -98,12 +118,12 @@ export function DestPicker({ destType, destId, onChange, className }: Props) {
       )}
       {needsId && !useSelect && (
         <TextField
-          label={destType === "external" ? "Number" : "Target"}
+          label={destType === "external" ? tr("Number") : tr("Target")}
           icon={MapPin}
           className="font-mono"
           value={destId ?? ""}
           onChange={(e) => onChange(destType, e.target.value || null)}
-          placeholder={destType === "external" ? "+90555…" : "id"}
+          placeholder={destType === "external" ? "+90555…" : tr("Number or ID")}
         />
       )}
     </div>

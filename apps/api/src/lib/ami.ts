@@ -1,7 +1,15 @@
 import net from "node:net";
 import { config } from "../config.js";
 
-/** Minimal AMI client for trunk qualify / status. */
+/**
+ * One AMI action on its own connection: log in, send, collect the reply.
+ *
+ * The action goes out as soon as the login is acknowledged, and the call ends
+ * with the action's own reply: its `Response` when that is the whole answer
+ * (DBPut, DBDel, Command, Ping) or the `EventList: Complete` event of a list.
+ * Waiting fixed times instead made every status poll 200 ms and every database
+ * write 1.7 s slower than Asterisk answered.
+ */
 export async function amiAction(
   action: Record<string, string>,
   timeoutMs = 4000,
@@ -12,14 +20,41 @@ export async function amiAction(
     const sock = net.connect({ host, port });
     let buf = "";
     const events: Record<string, string>[] = [];
+    let loggedIn = false;
+    let sent = false;
+    let settle: ReturnType<typeof setTimeout> | undefined;
+    let loginFallback: ReturnType<typeof setTimeout> | undefined;
+    const stop = () => {
+      clearTimeout(timer);
+      clearTimeout(settle);
+      clearTimeout(loginFallback);
+    };
+    const finish = () => {
+      stop();
+      sock.end();
+      resolve(events);
+    };
     const timer = setTimeout(() => {
+      stop();
       sock.destroy();
       reject(new Error("AMI timeout"));
     }, timeoutMs);
 
+    const send = () => {
+      if (sent) return;
+      sent = true;
+      // A CR/LF inside a value (an extension number, a queue name) would end
+      // this header and smuggle a second AMI action into the same session.
+      const clean = (x: string) => String(x).replace(/[\r\n]+/g, " ");
+      const lines = Object.entries(action).map(([k, v]) => `${clean(k)}: ${clean(v)}`);
+      sock.write(lines.join("\r\n") + "\r\n\r\n");
+      // A manager that never closes the reply still hands back what it sent.
+      if (action.Action !== "PJSIPShowEndpoints") settle = setTimeout(finish, 1500);
+    };
+
     sock.setEncoding("utf8");
     sock.on("error", (e) => {
-      clearTimeout(timer);
+      stop();
       reject(e);
     });
     sock.on("data", (chunk) => {
@@ -35,24 +70,20 @@ export async function amiAction(
         }
         events.push(map);
         if (map.Response === "Error") {
-          clearTimeout(timer);
+          stop();
           sock.end();
           reject(new Error(map.Message ?? "AMI error"));
           return;
         }
-        if (map.EventList === "Complete" || (map.Response === "Success" && !map.EventList && action.Action !== "PJSIPShowEndpoints")) {
-          if (action.Action === "Login" || action.Action === "Ping") {
-            clearTimeout(timer);
-            sock.end();
-            resolve(events);
-            return;
-          }
+        if (map.Response && !loggedIn) {
+          // The first reply on the connection answers the login.
+          loggedIn = true;
+          if (action.Action === "Login" || action.Action === "Ping") return finish();
+          send();
+          continue;
         }
-        if (map.EventList === "Complete") {
-          clearTimeout(timer);
-          sock.end();
-          resolve(events);
-        }
+        const wholeReply = map.Response === "Success" && !map.EventList;
+        if (sent && loggedIn && (map.EventList === "Complete" || wholeReply)) return finish();
       }
     });
 
@@ -66,22 +97,8 @@ export async function amiAction(
         "",
       ].join("\r\n");
       sock.write(login);
-      setTimeout(() => {
-        // A CR/LF inside a value (an extension number, a queue name) would end
-        // this header and smuggle a second AMI action into the same session.
-        const clean = (x: string) => String(x).replace(/[\r\n]+/g, " ");
-        const lines = Object.entries(action).map(([k, v]) => `${clean(k)}: ${clean(v)}`);
-        sock.write(lines.join("\r\n") + "\r\n\r\n");
-        if (action.Action === "PJSIPShowEndpoints") {
-          // wait for EventList Complete via data handler
-        } else {
-          setTimeout(() => {
-            clearTimeout(timer);
-            sock.end();
-            resolve(events);
-          }, 1500);
-        }
-      }, 200);
+      // A manager that does not acknowledge the login still gets the action.
+      loginFallback = setTimeout(send, 200);
     });
   });
 }
@@ -174,7 +191,10 @@ export async function fetchTrunkEndpointStatus(
       events.find((e) => e.DeviceState)?.DeviceState ??
       events.find((e) => e.Response === "Success")?.Message ??
       "unknown";
-    const rtt = contact?.RoundtripUsec ? Math.round(Number(contact.RoundtripUsec) / 1000) : null;
+    // An unreachable contact reports "N/A": NaN would make the status update fail
+    // in the database, so a dead trunk would never be recorded as down.
+    const usec = Number(contact?.RoundtripUsec);
+    const rtt = contact?.RoundtripUsec && Number.isFinite(usec) ? Math.round(usec / 1000) : null;
     return { status: normalizeTrunkStatus(String(state)), latencyMs: rtt };
   } catch (e) {
     return { status: normalizeTrunkStatus(`ami-error:${(e as Error).message}`), latencyMs: null };

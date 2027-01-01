@@ -54,8 +54,10 @@ type Out = {
   prepend?: string;
 };
 
-function seed(inbound: In[], outbound: Out[]) {
+function seed(inbound: In[], outbound: Out[], lists: Record<string, unknown[]> = {}) {
   apiGet.mockImplementation(async (path: string) => {
+    const list = lists[path.replace("/api/v1/admin/", "")];
+    if (list) return list;
     if (path === "/api/v1/admin/routes/inbound") return inbound;
     if (path === "/api/v1/admin/routes/outbound") return outbound;
     if (path === "/api/v1/admin/trunks") {
@@ -94,12 +96,20 @@ async function openCreate(index: 0 | 1) {
   return within(await screen.findByRole("dialog"));
 }
 
+/** Answers the delete confirmation and returns the text it asked. */
+async function confirmDelete() {
+  const ask = await screen.findByRole("alertdialog");
+  const text = ask.textContent ?? "";
+  await userEvent.click(within(ask).getByRole("button", { name: "Delete" }));
+  return text;
+}
+
 const calls = (p: string) => apiGet.mock.calls.filter(([x]) => x === p).length;
 
 const IN_ROW: In = { id: "in1", did: "902120000000", callerPattern: "_0532.", destType: "queue", destId: "800", priority: 10 };
 const OUT_ROW: Out = {
   id: "o1",
-  name: "Mobile",
+  name: "Cell out",
   pattern: "_05XXXXXXXXX",
   enabled: true,
   trunkIds: ["t1", "t2"],
@@ -119,10 +129,85 @@ describe("RoutesPage inbound", () => {
 
     const row = (await screen.findByText("902120000000")).closest("tr") as HTMLElement;
     expect(within(row).getByText("_0532.")).toBeInTheDocument();
-    expect(within(row).getByText("queue:800")).toBeInTheDocument();
+    expect(within(row).getByText("Queue: 800")).toBeInTheDocument();
     const fallback = screen.getByText("default").closest("tr") as HTMLElement;
     expect(within(fallback).getByText("*")).toBeInTheDocument();
-    expect(within(fallback).getByText("hangup:—")).toBeInTheDocument();
+    expect(within(fallback).getByText("Hangup")).toBeInTheDocument();
+  });
+
+  it("names each route's target instead of showing the stored type and id", async () => {
+    const row = (id: string, destType: string, destId: string | null): In => ({
+      id,
+      did: `did-${id}`,
+      callerPattern: null,
+      destType,
+      destId,
+      priority: 1,
+    });
+    seed(
+      [
+        row("a", "queue", "800"),
+        row("b", "extension", "ext-uuid"),
+        row("c", "voicemail", "101"),
+        row("d", "ring_group", "600"),
+        row("e", "flow", "flow-uuid"),
+        row("f", "schedule", "sched-uuid"),
+        row("g", "flow", "deleted-flow"),
+        row("h", "external", "+905551112233"),
+        row("i", "queue", null),
+        row("j", "conference", "9"),
+      ],
+      [],
+      {
+        queues: [{ id: "q1", number: "800", name: "Support" }],
+        extensions: [{ id: "ext-uuid", number: "101", name: "Alice" }],
+        "ring-groups": [{ id: "r1", number: "600", name: "Front desk" }],
+        flows: [{ id: "flow-uuid", name: "Main menu" }],
+        schedules: [{ id: "sched-uuid", name: "Business hours" }],
+      },
+    );
+    renderPage();
+
+    const cell = (id: string) => within(screen.getByText(`did-${id}`).closest("tr") as HTMLElement);
+    expect(await screen.findByText("Queue: 800 — Support")).toBeInTheDocument();
+    expect(await screen.findByText("Extension: 101 — Alice")).toBeInTheDocument();
+    expect(await screen.findByText("Voicemail: 101 — Alice")).toBeInTheDocument();
+    expect(await screen.findByText("Ring group: 600 — Front desk")).toBeInTheDocument();
+    expect(await screen.findByText("IVR flow: Main menu")).toBeInTheDocument();
+    expect(await screen.findByText("Schedule: Business hours")).toBeInTheDocument();
+    // A target whose object is gone, or of a type with no list, is shown as stored.
+    expect(cell("g").getByText("IVR flow: deleted-flow")).toBeInTheDocument();
+    expect(cell("h").getByText("External number: +905551112233")).toBeInTheDocument();
+    expect(cell("i").getByText("Queue: —")).toBeInTheDocument();
+    expect(cell("j").getByText("conference: 9")).toBeInTheDocument();
+  });
+
+  it("shows a retry notice instead of an empty table when the inbound list fails to load", async () => {
+    let fail = true;
+    apiGet.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/admin/routes/inbound" && fail) throw new Error("boom");
+      return path === "/api/v1/admin/routes/inbound" ? [IN_ROW] : [];
+    });
+    renderPage();
+
+    const card = within(section("routes.inbound") as HTMLElement);
+    expect(await card.findByRole("alert")).toHaveTextContent("Could not load this list");
+    expect(card.queryByRole("table")).not.toBeInTheDocument();
+    fail = false;
+    await userEvent.click(card.getByRole("button", { name: "Try again" }));
+    expect(await card.findByText("902120000000")).toBeInTheDocument();
+  });
+
+  it("refuses a route whose destination type needs a target when none is chosen", async () => {
+    seed([], []);
+    renderPage();
+    const d = await openCreate(0);
+
+    // The form opens on "IVR flow" with nothing picked.
+    await userEvent.click(d.getByRole("button", { name: "common.create" }));
+    expect(toastError).toHaveBeenCalledWith("Target: choose where the calls go");
+    expect(apiPost).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
   });
 
   it("creates a route with every field and refetches", async () => {
@@ -156,7 +241,7 @@ describe("RoutesPage inbound", () => {
     await waitFor(() => expect(calls("/api/v1/admin/routes/inbound")).toBeGreaterThan(before));
   });
 
-  it("sends a blank caller pattern and a cleared target as null", async () => {
+  it("refuses a cleared target, and sends a blank caller pattern and no target for Hangup", async () => {
     seed([], []);
     apiPost.mockResolvedValue({ id: "in9" });
     renderPage();
@@ -166,13 +251,18 @@ describe("RoutesPage inbound", () => {
     await userEvent.type(d.getByPlaceholderText("+90555…"), "1");
     await userEvent.clear(d.getByPlaceholderText("+90555…"));
     await userEvent.click(d.getByRole("button", { name: "common.create" }));
+    expect(toastError).toHaveBeenCalledWith("Target: choose where the calls go");
+    expect(apiPost).not.toHaveBeenCalled();
+
+    await chooseOption(d.getByLabelText("Type"), "Hangup");
+    await userEvent.click(d.getByRole("button", { name: "common.create" }));
 
     await waitFor(() => expect(apiPost).toHaveBeenCalled());
     expect(apiPost.mock.calls[0]![1]).toEqual({
       did: "default",
       callerPattern: null,
       priority: 100,
-      destType: "external",
+      destType: "hangup",
       destId: null,
     });
   });
@@ -235,6 +325,7 @@ describe("RoutesPage inbound", () => {
     apiPost.mockRejectedValue(new Error("invalid destType"));
     renderPage();
     const d = await openCreate(0);
+    await chooseOption(d.getByLabelText("Type"), "Hangup");
     await userEvent.click(d.getByRole("button", { name: "common.create" }));
 
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("invalid destType"));
@@ -246,6 +337,7 @@ describe("RoutesPage inbound", () => {
     apiPost.mockReturnValue(new Promise(() => undefined));
     renderPage();
     const d = await openCreate(0);
+    await chooseOption(d.getByLabelText("Type"), "Hangup");
     await userEvent.click(d.getByRole("button", { name: "common.create" }));
     await waitFor(() => expect(apiPost).toHaveBeenCalledTimes(1));
     // A submit that still reaches the form while pending (the button is disabled) is dropped.
@@ -260,12 +352,32 @@ describe("RoutesPage inbound", () => {
 
     const row = (await screen.findByText("902120000000")).closest("tr") as HTMLElement;
     await userEvent.click(within(row).getByRole("button", { name: "common.delete" }));
+    // Nothing is deleted until the question naming the route is answered.
+    await screen.findByRole("alertdialog");
+    expect(apiDelete).not.toHaveBeenCalled();
+    expect(await confirmDelete()).toContain("inbound route 902120000000");
     await waitFor(() => expect(apiDelete).toHaveBeenCalledWith("/api/v1/admin/routes/inbound/in1"));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Inbound route deleted"));
     await waitFor(() => expect(calls("/api/v1/admin/routes/inbound")).toBe(2));
 
     const again = (await screen.findByText("902120000000")).closest("tr") as HTMLElement;
     await userEvent.click(within(again).getByRole("button", { name: "common.delete" }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Error: gone"));
+    await confirmDelete();
+    // The server's own words, and the list is reloaded because the row may be gone.
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("gone"));
+    await waitFor(() => expect(calls("/api/v1/admin/routes/inbound")).toBe(3));
+  });
+
+  it("keeps the route when the delete confirmation is cancelled", async () => {
+    seed([IN_ROW], []);
+    renderPage();
+
+    const row = (await screen.findByText("902120000000")).closest("tr") as HTMLElement;
+    await userEvent.click(within(row).getByRole("button", { name: "common.delete" }));
+    const ask = await screen.findByRole("alertdialog");
+    await userEvent.click(within(ask).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(apiDelete).not.toHaveBeenCalled();
   });
 });
 
@@ -279,11 +391,19 @@ describe("RoutesPage outbound", () => {
   });
 
   it("lists routes with their permission and enabled flag", async () => {
-    seed([], [OUT_ROW, { ...OUT_ROW, id: "o2", name: "Intl", enabled: false, requiredPermission: "international" }]);
+    seed([], [
+      OUT_ROW,
+      { ...OUT_ROW, id: "o2", name: "Intl", enabled: false, requiredPermission: "international" },
+      { ...OUT_ROW, id: "o3", name: "Legacy", requiredPermission: "premium" },
+    ]);
     renderPage();
 
-    const row = (await screen.findByText("Mobile")).closest("tr") as HTMLElement;
+    const row = (await screen.findByText("Cell out")).closest("tr") as HTMLElement;
     expect(within(row).getByText("_05XXXXXXXXX")).toBeInTheDocument();
+    // The permission is named, not shown as the stored key; an unknown key stays as stored.
+    expect(within(row).getByText("Mobile")).toBeInTheDocument();
+    expect(within(screen.getByText("Intl").closest("tr") as HTMLElement).getByText("International")).toBeInTheDocument();
+    expect(within(screen.getByText("Legacy").closest("tr") as HTMLElement).getByText("premium")).toBeInTheDocument();
     expect(within(row).getByText("common.yes")).toBeInTheDocument();
     const off = screen.getByText("Intl").closest("tr") as HTMLElement;
     expect(within(off).getByText("common.no")).toBeInTheDocument();
@@ -300,7 +420,7 @@ describe("RoutesPage outbound", () => {
     await userEvent.clear(pattern);
     await userEvent.type(pattern, "_00.");
     await chooseOption(d.getByLabelText("Trunk"), "Backup SIP");
-    await chooseOption(d.getByLabelText("Permission"), "international");
+    await chooseOption(d.getByLabelText("Permission"), "International");
     await userEvent.click(d.getByRole("checkbox", { name: "common.enabled" }));
     const before = calls("/api/v1/admin/routes/outbound");
     await userEvent.click(d.getByRole("button", { name: "common.create" }));
@@ -322,19 +442,47 @@ describe("RoutesPage outbound", () => {
 
   // Regression: with no trunk picked the page posted trunkIds [""], which the
   // API stores (min(1) is satisfied) and dialing then silently skips.
-  it("sends no trunk ids when none is picked so the API can reject it", async () => {
+  it("refuses a route with no trunk picked and names the field", async () => {
     seed([], []);
-    apiPost.mockRejectedValue(new Error("trunkIds: at least 1"));
     renderPage();
     const d = await openCreate(1);
 
     await userEvent.type(d.getByLabelText("Name"), "Any");
     await userEvent.click(d.getByRole("button", { name: "common.create" }));
 
-    await waitFor(() => expect(apiPost).toHaveBeenCalled());
-    expect(apiPost.mock.calls[0]![1]).toMatchObject({ trunkIds: [] });
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("trunkIds: at least 1"));
+    expect(toastError).toHaveBeenCalledWith("Trunk: choose the trunk this route dials through");
+    expect(apiPost).not.toHaveBeenCalled();
     expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+
+  it("shows the server's message when a save is refused", async () => {
+    seed([], []);
+    apiPost.mockRejectedValue(new Error("Validation failed: pattern: Invalid"));
+    renderPage();
+    const d = await openCreate(1);
+
+    await userEvent.type(d.getByLabelText("Name"), "Any");
+    await chooseOption(d.getByLabelText("Trunk"), "Main SIP");
+    await userEvent.click(d.getByRole("button", { name: "common.create" }));
+
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Validation failed: pattern: Invalid"));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+
+  it("shows a retry notice instead of an empty table when the outbound list fails to load", async () => {
+    let fail = true;
+    apiGet.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/admin/routes/outbound" && fail) throw new Error("boom");
+      return path === "/api/v1/admin/routes/outbound" ? [OUT_ROW] : [];
+    });
+    renderPage();
+
+    const card = within(section("routes.outbound") as HTMLElement);
+    expect(await card.findByRole("alert")).toHaveTextContent("Could not load this list");
+    expect(card.queryByRole("table")).not.toBeInTheDocument();
+    fail = false;
+    await userEvent.click(card.getByRole("button", { name: "Try again" }));
+    expect(await card.findByText("Cell out")).toBeInTheDocument();
   });
 
   // Regression: editing an outbound route reset stripPrefix/prepend to 0/""
@@ -345,7 +493,7 @@ describe("RoutesPage outbound", () => {
     apiPatch.mockResolvedValue({});
     renderPage();
 
-    const row = (await screen.findByText("Mobile")).closest("tr") as HTMLElement;
+    const row = (await screen.findByText("Cell out")).closest("tr") as HTMLElement;
     await userEvent.click(within(row).getByRole("button", { name: "Edit" }));
     const d = within(await screen.findByRole("dialog"));
     const name = d.getByLabelText("Name");
@@ -389,10 +537,15 @@ describe("RoutesPage outbound", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
     const d = within(await screen.findByRole("dialog"));
     expect(d.getByRole("checkbox", { name: "common.enabled" })).not.toBeChecked();
+    // A route stored without a trunk cannot be saved until one is picked.
+    await userEvent.click(d.getByRole("button", { name: "common.save" }));
+    expect(toastError).toHaveBeenCalledWith("Trunk: choose the trunk this route dials through");
+    expect(apiPatch).not.toHaveBeenCalled();
+    await chooseOption(d.getByLabelText("Trunk"), "Main SIP");
     await userEvent.click(d.getByRole("button", { name: "common.save" }));
 
     await waitFor(() => expect(apiPatch).toHaveBeenCalled());
-    expect(apiPatch.mock.calls[0]![1]).toMatchObject({ stripPrefix: 0, prepend: "", trunkIds: [], enabled: false });
+    expect(apiPatch.mock.calls[0]![1]).toMatchObject({ stripPrefix: 0, prepend: "", trunkIds: ["t1"], enabled: false });
   });
 
   it("forgets the kept fields after a cancelled edit", async () => {
@@ -421,6 +574,7 @@ describe("RoutesPage outbound", () => {
     renderPage();
     const d = await openCreate(1);
     await userEvent.type(d.getByLabelText("Name"), "Slow");
+    await chooseOption(d.getByLabelText("Trunk"), "Main SIP");
     await userEvent.click(d.getByRole("button", { name: "common.create" }));
     await waitFor(() => expect(apiPost).toHaveBeenCalledTimes(1));
     // A submit that still reaches the form while pending (the button is disabled) is dropped.
@@ -433,14 +587,19 @@ describe("RoutesPage outbound", () => {
     apiDelete.mockResolvedValueOnce({}).mockRejectedValueOnce(new Error("locked"));
     renderPage();
 
-    const row = (await screen.findByText("Mobile")).closest("tr") as HTMLElement;
+    const row = (await screen.findByText("Cell out")).closest("tr") as HTMLElement;
     await userEvent.click(within(row).getByRole("button", { name: "common.delete" }));
+    await screen.findByRole("alertdialog");
+    expect(apiDelete).not.toHaveBeenCalled();
+    expect(await confirmDelete()).toContain("outbound route Cell out");
     await waitFor(() => expect(apiDelete).toHaveBeenCalledWith("/api/v1/admin/routes/outbound/o1"));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Outbound route deleted"));
     await waitFor(() => expect(calls("/api/v1/admin/routes/outbound")).toBe(2));
 
-    const again = (await screen.findByText("Mobile")).closest("tr") as HTMLElement;
+    const again = (await screen.findByText("Cell out")).closest("tr") as HTMLElement;
     await userEvent.click(within(again).getByRole("button", { name: "common.delete" }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Error: locked"));
+    await confirmDelete();
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("locked"));
   });
 
   it("dismisses the outbound dialog with Escape", async () => {

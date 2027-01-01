@@ -8,7 +8,7 @@ import { signOut } from "../../components/AppBrand";
 import { useNavigate } from "react-router-dom";
 import { usePhoneOptional } from "../../lib/phone-context";
 import { useStore } from "../../store";
-import { setAppLocale } from "../../i18n";
+import { setAppLocale, tr } from "../../i18n";
 import { Button, PageHeader, SectionCard, Segmented, SelectField, TextAreaField, TextField, usePendingAction } from "../../components/ui";
 
 type Fwd = {
@@ -20,6 +20,65 @@ type Fwd = {
 };
 
 const DEVICE_KEY = "monosip.audioDevices";
+/** The API's answer to a wrong current password; shown in the user's language. */
+const WRONG_CURRENT_PASSWORD = "Current password is incorrect";
+
+/** Extension numbers are 2-6 digits; anything else can never be a forward target. */
+const EXTENSION_NUMBER = /^\d{2,6}$/;
+/** An outside number: optional +, then enough digits to be dialable. */
+const EXTERNAL_NUMBER = /^\+?\d{3,20}$/;
+
+/** A rule set by the administrator stores the target's id instead of its number. */
+const STORED_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The target as it is sent: numbers are often pasted with spaces, dashes or brackets. */
+function forwardTarget(rule: Fwd): string | null {
+  const raw = (rule.destId ?? "").trim();
+  if (STORED_ID.test(raw)) return raw;
+  return raw.replace(/[\s\-().]/g, "") || null;
+}
+
+function conditionLabel(condition: string): string {
+  return condition === "noanswer" ? tr("No answer") : condition === "chanunavail" ? tr("Unavailable") : tr("Busy");
+}
+
+/**
+ * Why the rules cannot be sent, or null when they can. Checked here so the user
+ * is told which rule is wrong instead of saving a forward that goes nowhere.
+ */
+function forwardingProblem(rules: Fwd[]): string | null {
+  for (const rule of rules) {
+    const name = conditionLabel(rule.condition);
+    const target = forwardTarget(rule) ?? "";
+    // An id was picked by the administrator from a list; the server checks it still exists.
+    const typed = !STORED_ID.test(target);
+    if (typed && rule.destType === "extension" && !EXTENSION_NUMBER.test(target)) {
+      return tr("{{rule}}: enter an extension number (2 to 6 digits)", { rule: name });
+    }
+    if (typed && rule.destType === "external" && !EXTERNAL_NUMBER.test(target)) {
+      return tr("{{rule}}: enter a phone number (digits only, at least 3)", { rule: name });
+    }
+    // Only the no-answer rule shows its ring time, so only that one can be corrected here.
+    if (
+      rule.condition === "noanswer" &&
+      (!Number.isInteger(rule.ringSeconds) || rule.ringSeconds < 5 || rule.ringSeconds > 120)
+    ) {
+      return tr("{{rule}}: ring seconds must be between 5 and 120", { rule: name });
+    }
+  }
+  return null;
+}
+
+/** The API refuses a rule in English; the refusals it is known to give are shown in the user's language. */
+function forwardingError(message: string): string {
+  const known: Record<string, string> = {
+    "Forward number is required": tr("Forward number is required"),
+    "Forward target extension does not exist": tr("Forward target extension does not exist"),
+    "Cannot forward calls to your own extension": tr("Cannot forward calls to your own extension"),
+    "Mobile/external forward not allowed for this extension": tr("Mobile/external forward not allowed for this extension"),
+  };
+  return known[message] ?? message;
+}
 
 export function MySettingsPage() {
   const { t, i18n } = useTranslation();
@@ -32,6 +91,7 @@ export function MySettingsPage() {
   const qc = useQueryClient();
   const [lang, setLangState] = useState(() => (i18n?.language || "en").slice(0, 2));
   const [password, setPassword] = useState("");
+  const [currentPassword, setCurrentPassword] = useState("");
   const [greet, setGreet] = useState("");
   const [greetVoice, setGreetVoice] = useState("female");
   const [greetLang, setGreetLang] = useState<"en" | "tr">("tr");
@@ -132,10 +192,11 @@ export function MySettingsPage() {
   }
 
   const savePass = useMutation({
-    mutationFn: () => api.patch("/api/v1/me/password", { password }),
+    mutationFn: () => api.patch("/api/v1/me/password", { currentPassword, password }),
     onSuccess: () => {
-      toast.success("OK");
+      toast.success(tr("Password changed"));
       setPassword("");
+      setCurrentPassword("");
       const live = phoneState?.phone;
       if (!live || phoneState?.inCall) return;
       void api
@@ -149,7 +210,8 @@ export function MySettingsPage() {
         .then((creds) => live.connect(creds))
         .catch((e: Error) => toast.error(e.message));
     },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) =>
+      toast.error(e.message === WRONG_CURRENT_PASSWORD ? tr("Current password is incorrect") : e.message),
   });
 
   const saveGreet = useMutation({
@@ -174,15 +236,24 @@ export function MySettingsPage() {
           condition: f.condition,
           ringSeconds: f.ringSeconds,
           destType: f.destType,
-          destId: f.destId || null,
+          destId: forwardTarget(f),
         })),
       ),
     onSuccess: () => {
-      toast.success("Forwarding saved");
+      toast.success(tr("Forwarding saved"));
       void qc.invalidateQueries({ queryKey: ["forwarding"] });
     },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => toast.error(forwardingError(e.message)),
   });
+
+  function submitFwd() {
+    const problem = forwardingProblem(fwds);
+    if (problem) {
+      toast.error(problem);
+      return;
+    }
+    saveFwd.mutate();
+  }
 
   function patchFwd(condition: string, patch: Partial<Fwd>) {
     setFwds((prev) => prev.map((f) => (f.condition === condition ? { ...f, ...patch } : f)));
@@ -240,9 +311,18 @@ export function MySettingsPage() {
       </div>
       <SectionCard title={t("auth.password")} icon={KeyRound} tone="cyan">
         <TextField
-          label={t("auth.password")}
+          label={tr("Current password")}
           icon={KeyRound}
           type="password"
+          autoComplete="current-password"
+          value={currentPassword}
+          onChange={(e) => setCurrentPassword(e.target.value)}
+        />
+        <TextField
+          label={tr("New password")}
+          icon={KeyRound}
+          type="password"
+          autoComplete="new-password"
           value={password}
           onChange={(e) => setPassword(e.target.value)}
         />
@@ -251,7 +331,7 @@ export function MySettingsPage() {
             variant="solid"
             type="button"
             pending={savePass.isPending}
-            disabled={password.length < 8}
+            disabled={password.length < 8 || !currentPassword}
             // disabled/pending above already block a short or in-flight save.
             onClick={() => savePass.mutate()}
           >
@@ -259,18 +339,13 @@ export function MySettingsPage() {
           </Button>
         </div>
       </SectionCard>
-      <SectionCard title="Call forwarding" icon={PhoneForwarded} tone="cyan">
+      <SectionCard title={tr("Call forwarding")} icon={PhoneForwarded} tone="cyan">
+        <div className="space-y-3">
         {fwds.map((fwd) => (
           <div key={fwd.condition} className="space-y-2 rounded border border-[var(--border)] p-3">
-            <div className="text-sm font-medium capitalize">
-              {fwd.condition === "noanswer"
-                ? "No answer"
-                : fwd.condition === "chanunavail"
-                  ? "Unavailable"
-                  : "Busy"}
-            </div>
+            <div className="text-sm font-medium">{conditionLabel(fwd.condition)}</div>
             <SelectField
-              label="Destination"
+              label={tr("Destination")}
               value={fwd.destType}
               onValueChange={(next) =>
                 patchFwd(fwd.condition, {
@@ -279,23 +354,24 @@ export function MySettingsPage() {
                 })
               }
               options={[
-                { value: "voicemail", label: "Voicemail" },
-                { value: "extension", label: "Extension" },
-                { value: "hangup", label: "Hangup" },
-                ...(me.data?.mobileForwardAllowed ? [{ value: "external", label: "Mobile / external" }] : []),
+                { value: "voicemail", label: tr("Voicemail") },
+                { value: "extension", label: tr("Extension") },
+                { value: "hangup", label: tr("Hangup") },
+                ...(me.data?.mobileForwardAllowed ? [{ value: "external", label: tr("Mobile / external") }] : []),
               ]}
             />
             {(fwd.destType === "extension" || fwd.destType === "external") && (
               <TextField
-                label={fwd.destType === "external" ? "Mobile number" : "Extension number"}
-                placeholder={fwd.destType === "external" ? "Mobile number" : "Extension number"}
+                label={fwd.destType === "external" ? tr("Mobile number") : tr("Extension number")}
+                placeholder={fwd.destType === "external" ? tr("Mobile number") : tr("Extension number")}
+                inputMode="tel"
                 value={fwd.destId ?? ""}
                 onChange={(e) => patchFwd(fwd.condition, { destId: e.target.value })}
               />
             )}
             {fwd.condition === "noanswer" && (
               <TextField
-                label="Ring seconds"
+                label={tr("Ring seconds")}
                 type="number"
                 value={String(fwd.ringSeconds)}
                 onChange={(e) => patchFwd(fwd.condition, { ringSeconds: Number(e.target.value) })}
@@ -303,16 +379,17 @@ export function MySettingsPage() {
             )}
           </div>
         ))}
-        <div className="settings-save">
+        </div>
+        {/* The rule cards carry no bottom margin of their own, unlike plain fields. */}
+        <div className="settings-save mt-3">
           <Button
             variant="solid"
             type="button"
             pending={saveFwd.isPending}
-            onClick={() => {
-              if (!saveFwd.isPending) saveFwd.mutate();
-            }}
+            // pending disables the button, so a second save cannot start.
+            onClick={submitFwd}
           >
-            Save forwarding
+            {tr("Save forwarding")}
           </Button>
         </div>
       </SectionCard>
@@ -352,16 +429,21 @@ export function MySettingsPage() {
             ]}
           />
         </div>
+        {saveGreet.isPending ? (
+          // Speech synthesis takes several seconds; say so, or the page looks stuck.
+          <p role="status" className="text-xs text-[var(--text-muted)]">
+            {t("portal.greetingGenerating")}
+          </p>
+        ) : null}
         <div className="settings-save">
           <Button
             variant="solid"
             type="button"
             pending={saveGreet.isPending}
-            onClick={() => {
-              if (!saveGreet.isPending) saveGreet.mutate();
-            }}
+            // pending disables the button, so the greeting is not generated twice.
+            onClick={() => saveGreet.mutate()}
           >
-            {t("common.save")}
+            {saveGreet.isPending ? t("portal.greetingSaving") : t("common.save")}
           </Button>
         </div>
       </SectionCard>

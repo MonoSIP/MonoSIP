@@ -393,11 +393,32 @@ describe("RecordingsPage access log", () => {
     expect(await within(dialog).findByText("No one has opened this recording yet.")).toBeInTheDocument();
   });
 
-  it("says so when the access log cannot be loaded", async () => {
+  it("says so when the access log cannot be loaded, and retries", async () => {
     accessLogs.r1 = new Error("forbidden");
     renderPage(<RecordingsPage />);
     const dialog = await openLog("100 → 101");
-    expect(await within(dialog).findByText("Could not load the access log")).toBeInTheDocument();
+    const alert = await within(dialog).findByRole("alert");
+    expect(within(dialog).queryByText("No one has opened this recording yet.")).toBeNull();
+    delete accessLogs.r1;
+    await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await within(dialog).findByText("No one has opened this recording yet.")).toBeInTheDocument();
+  });
+});
+
+describe("RecordingsPage failed load", () => {
+  it("says the list could not be loaded instead of claiming there are no recordings, and retries", async () => {
+    const working = listImpl;
+    listImpl = () => {
+      throw new Error("down");
+    };
+    renderPage(<RecordingsPage />);
+    const alert = await screen.findByRole("alert");
+    expect(screen.queryByText("No recordings yet.")).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
+    listImpl = working;
+    await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("100 → 101")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });
 

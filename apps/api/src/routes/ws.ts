@@ -1,10 +1,39 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { ari } from "../asterisk/ari.js";
 import { getSessionToken, resolveActor } from "../lib/auth.js";
 import { liveEvents } from "../lib/live-events.js";
+import { isAllowedCorsOrigin } from "../lib/cors-origin.js";
+
+/** How often an open socket's session is looked up again. */
+const SESSION_RECHECK_MS = 10_000;
+
+/** Open sockets by session token, so the code that ends a session can drop them at once. */
+const socketsBySession = new Map<string, Set<() => void>>();
+
+/**
+ * Close every live socket of a session that was just ended (logout, password
+ * change). Sockets nobody closes this way still go at their next re-check.
+ */
+export function closeSocketsForSession(token: string): number {
+  const enders = [...(socketsBySession.get(token) ?? [])];
+  for (const end of enders) end();
+  return enders.length;
+}
 
 export async function wsRoutes(app: FastifyInstance) {
-  app.get("/ws", { websocket: true }, (socket, req) => {
+  const opts = {
+    websocket: true,
+    // Browsers send cookies on a cross-site WebSocket handshake and CORS does
+    // not apply to it, so the origin rule of the HTTP API is enforced here.
+    // No Origin (a non-browser client) stays allowed, as it is for the API.
+    preValidation: async (req: FastifyRequest, reply: FastifyReply) => {
+      if (!isAllowedCorsOrigin(req.headers.origin)) {
+        return reply.code(403).send({ error: "Origin not allowed" });
+      }
+    },
+  } as const;
+
+  app.get("/ws", opts, (socket, req) => {
     let closed = false;
     const send = (type: string, payload: unknown) => {
       if (closed) return;
@@ -23,6 +52,7 @@ export async function wsRoutes(app: FastifyInstance) {
     // await; the auth continuation bails out when the socket died meanwhile.
     let tick: ReturnType<typeof setInterval> | undefined;
     let ping: ReturnType<typeof setInterval> | undefined;
+    let recheck: ReturnType<typeof setInterval> | undefined;
     let teardown: () => void = () => {
       closed = true;
     };
@@ -32,7 +62,8 @@ export async function wsRoutes(app: FastifyInstance) {
     // unhandled rejection, which is fatal and would take the whole API down.
     // An unauthenticated client must not be able to trigger that.
     void (async () => {
-      const actor = await resolveActor(getSessionToken(req));
+      const token = getSessionToken(req);
+      const actor = await resolveActor(token);
       if (closed) return; // socket died during auth — nothing was registered
       if (!actor) {
         send("error", { message: "Unauthorized" });
@@ -116,9 +147,34 @@ export async function wsRoutes(app: FastifyInstance) {
 
       ping = setInterval(() => send("ping", {}), 15000);
 
+      // The session was only checked at connect: a socket left open kept
+      // receiving this user's events after logout or expiry.
+      const endSession = () => {
+        if (closed) return;
+        send("error", { message: "Session ended" });
+        teardown();
+        socket.close(1008, "Session ended");
+      };
+      // An authenticated actor always came from a token.
+      const sessionToken = token as string;
+      const enders = socketsBySession.get(sessionToken) ?? new Set<() => void>();
+      enders.add(endSession);
+      socketsBySession.set(sessionToken, enders);
+      recheck = setInterval(() => {
+        resolveActor(sessionToken).then(
+          (still) => {
+            if (!still) endSession();
+          },
+          () => undefined, // database hiccup: keep the socket, ask again next time
+        );
+      }, SESSION_RECHECK_MS);
+
       teardown = () => {
         closed = true;
         clearInterval(ping);
+        clearInterval(recheck);
+        enders.delete(endSession);
+        if (!enders.size) socketsBySession.delete(sessionToken);
         if (tick) clearInterval(tick);
         ari.off("calls", onCalls);
         ari.off("extension.state", onExt);

@@ -35,7 +35,7 @@ vi.mock("sonner", () => ({
   },
 }));
 
-import { IntegrationsPage } from "./IntegrationsPage";
+import { IntegrationsPage, isIpOrCidr } from "./IntegrationsPage";
 import i18n, { tr } from "../../i18n";
 
 let hooks: Array<{ id: string; url: string; active: boolean }>;
@@ -74,6 +74,14 @@ function set(el: HTMLElement, value: string) {
   fireEvent.change(el, { target: { value } });
 }
 
+/** Answers the delete confirmation and returns the text it asked. */
+async function confirmDelete() {
+  const ask = await screen.findByRole("alertdialog");
+  const text = ask.textContent ?? "";
+  await ue().click(within(ask).getByRole("button", { name: "Delete" }));
+  return text;
+}
+
 function refetches(path: string) {
   return apiGet.mock.calls.filter((c) => c[0] === path).length;
 }
@@ -87,9 +95,10 @@ describe("IntegrationsPage webhooks", () => {
     await user.click(screen.getByRole("button", { name: "common.create" }));
     const dialog = await screen.findByRole("dialog", { name: "Webhooks" });
     const input = within(dialog).getByLabelText("Webhook URL");
-    expect(input).toHaveValue("https://example.com/webhook");
-    await user.clear(input);
-    set(input, "https://erp.test/in");
+    // The example address is a placeholder: a pre-filled field would be saved as typed.
+    expect(input).toHaveValue("");
+    expect(input).toHaveAttribute("placeholder", "https://example.com/webhook");
+    set(input, " https://erp.test/in ");
     await user.click(within(dialog).getByRole("button", { name: "common.create" }));
     await waitFor(() =>
       expect(apiPost).toHaveBeenCalledWith("/api/v1/admin/webhooks", {
@@ -98,8 +107,54 @@ describe("IntegrationsPage webhooks", () => {
         active: true,
       }),
     );
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Webhook created"));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     await waitFor(() => expect(refetches("/api/v1/admin/webhooks")).toBe(2));
+  });
+
+  it.each(["", "   ", "crm.test/hook", "ftp://crm.test/hook"])(
+    "refuses to create a webhook whose URL is %j",
+    async (value) => {
+      renderPage(<IntegrationsPage />);
+      const user = ue();
+      await user.click(await screen.findByRole("button", { name: "common.create" }));
+      const dialog = await screen.findByRole("dialog", { name: "Webhooks" });
+      set(within(dialog).getByLabelText("Webhook URL"), value);
+      await user.click(within(dialog).getByRole("button", { name: "common.create" }));
+      expect(toastError).toHaveBeenCalledWith(
+        "Webhook URL: enter an address that starts with http:// or https://",
+      );
+      expect(apiPost).not.toHaveBeenCalled();
+      expect(screen.getByRole("dialog")).toBeInTheDocument();
+    },
+  );
+
+  it("forgets an abandoned URL when the dialog is closed", async () => {
+    renderPage(<IntegrationsPage />);
+    const user = ue();
+    await user.click(await screen.findByRole("button", { name: "common.create" }));
+    set(within(await screen.findByRole("dialog")).getByLabelText("Webhook URL"), "https://draft.test");
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    await user.click(screen.getByRole("button", { name: "common.create" }));
+    expect(within(await screen.findByRole("dialog")).getByLabelText("Webhook URL")).toHaveValue("");
+  });
+
+  it("shows a retry notice instead of an empty table when the webhooks fail to load", async () => {
+    let fail = true;
+    const base = apiGet.getMockImplementation()!;
+    apiGet.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/admin/webhooks" && fail) throw new Error("boom");
+      return base(path);
+    });
+    renderPage(<IntegrationsPage />);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Could not load this list");
+    // Only the failed list is replaced.
+    expect(screen.getAllByRole("table")).toHaveLength(2);
+    fail = false;
+    await ue().click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("https://crm.test/hook")).toBeInTheDocument();
   });
 
   it("toasts the error and keeps the form open when webhook create fails", async () => {
@@ -108,6 +163,7 @@ describe("IntegrationsPage webhooks", () => {
     const user = ue();
     await user.click(await screen.findByRole("button", { name: "common.create" }));
     const dialog = await screen.findByRole("dialog", { name: "Webhooks" });
+    set(within(dialog).getByLabelText("Webhook URL"), "https://erp.test/in");
     await user.click(within(dialog).getByRole("button", { name: "common.create" }));
     // Regression: the mutation had no error handler, so a failure was silent.
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("Invalid url"));
@@ -121,6 +177,7 @@ describe("IntegrationsPage webhooks", () => {
     const user = ue();
     await user.click(await screen.findByRole("button", { name: "common.create" }));
     const dialog = await screen.findByRole("dialog", { name: "Webhooks" });
+    set(within(dialog).getByLabelText("Webhook URL"), "https://erp.test/in");
     await user.click(within(dialog).getByRole("button", { name: "common.create" }));
     await waitFor(() => expect(apiPost).toHaveBeenCalledTimes(1));
     fireEvent.submit(within(dialog).getByLabelText("Webhook URL").closest("form")!);
@@ -146,7 +203,7 @@ describe("IntegrationsPage webhooks", () => {
     apiPost.mockRejectedValue(new Error("timeout"));
     renderPage(<IntegrationsPage />);
     await ue().click(await screen.findByRole("button", { name: "Test" }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Error: timeout"));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("timeout"));
   });
 
   it("deletes a webhook and toasts the result, or the error", async () => {
@@ -154,10 +211,29 @@ describe("IntegrationsPage webhooks", () => {
     renderPage(<IntegrationsPage />);
     const row = (await screen.findByText("https://crm.test/hook")).closest("tr") as HTMLElement;
     await ue().click(within(row).getByRole("button", { name: "common.delete" }));
+    // Nothing is deleted until the question naming the webhook is answered.
+    await screen.findByRole("alertdialog");
+    expect(apiDelete).not.toHaveBeenCalled();
+    expect(await confirmDelete()).toContain("webhook https://crm.test/hook");
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Webhook deleted"));
+    expect(apiDelete).toHaveBeenCalledWith("/api/v1/admin/webhooks/w1");
+    await waitFor(() => expect(refetches("/api/v1/admin/webhooks")).toBe(2));
     apiDelete.mockRejectedValueOnce(new Error("gone"));
     await ue().click(within(row).getByRole("button", { name: "common.delete" }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Error: gone"));
+    await confirmDelete();
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("gone"));
+    // Reloaded after the refusal too: the row may already be gone on the server.
+    await waitFor(() => expect(refetches("/api/v1/admin/webhooks")).toBe(3));
+  });
+
+  it("keeps the webhook when the confirmation is cancelled", async () => {
+    renderPage(<IntegrationsPage />);
+    const row = (await screen.findByText("https://crm.test/hook")).closest("tr") as HTMLElement;
+    await ue().click(within(row).getByRole("button", { name: "common.delete" }));
+    const ask = await screen.findByRole("alertdialog");
+    await ue().click(within(ask).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(apiDelete).not.toHaveBeenCalled();
   });
 });
 
@@ -182,10 +258,15 @@ describe("IntegrationsPage widgets", () => {
     const user = ue();
     await user.click(await screen.findByRole("button", { name: "Create widget" }));
     const dialog = await screen.findByRole("dialog", { name: "Create widget" });
-    await user.clear(within(dialog).getByLabelText("Name"));
-    set(within(dialog).getByLabelText("Name"), "Shop");
+    // Example values are placeholders, never a value that would be saved as typed.
+    expect(within(dialog).getByLabelText("Name")).toHaveValue("");
+    expect(within(dialog).getByLabelText("Name")).toHaveAttribute("placeholder", "Website");
+    set(within(dialog).getByLabelText("Name"), " Shop ");
     const did = within(dialog).getByLabelText("Virtual DID");
-    await user.clear(did);
+    expect(did).toHaveValue("");
+    expect(did).toHaveAttribute("placeholder", "7001");
+    // A new widget has no Enabled switch: it is created enabled.
+    expect(within(dialog).queryByRole("checkbox", { name: "Enabled" })).not.toBeInTheDocument();
     // Non-digits are stripped as you type.
     set(did, "70-a09");
     expect(did).toHaveValue("7009");
@@ -222,12 +303,105 @@ describe("IntegrationsPage widgets", () => {
     const user = ue();
     await user.click(await screen.findByRole("button", { name: "Create widget" }));
     const dialog = await screen.findByRole("dialog", { name: "Create widget" });
+    set(within(dialog).getByLabelText("Name"), "Shop");
+    set(within(dialog).getByLabelText("Virtual DID"), "7009");
+    await pickOption(within(dialog).getByRole("combobox", { name: "Type" }), "Hangup");
     await user.click(within(dialog).getByRole("button", { name: "Create widget" }));
     await waitFor(() => expect(apiPost).toHaveBeenCalledTimes(1));
+    expect(apiPost.mock.calls[0]![1]).toMatchObject({ destType: "hangup", destId: null, callbackEnabled: false });
     fireEvent.submit(within(dialog).getByLabelText("Name").closest("form")!);
     expect(apiPost).toHaveBeenCalledTimes(1);
     reject(new Error("Number taken"));
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("Number taken"));
+  });
+
+  it("refuses an incomplete widget and names the field", async () => {
+    renderPage(<IntegrationsPage />);
+    const user = ue();
+    await user.click(await screen.findByRole("button", { name: "Create widget" }));
+    const dialog = await screen.findByRole("dialog", { name: "Create widget" });
+    const submit = () => user.click(within(dialog).getByRole("button", { name: "Create widget" }));
+
+    await submit();
+    expect(toastError).toHaveBeenLastCalledWith("Name: enter a name for the widget");
+    set(within(dialog).getByLabelText("Name"), "Shop");
+    await submit();
+    expect(toastError).toHaveBeenLastCalledWith("Virtual DID: enter 2 to 20 digits");
+    set(within(dialog).getByLabelText("Virtual DID"), "7");
+    await submit();
+    expect(toastError).toHaveBeenLastCalledWith("Virtual DID: enter 2 to 20 digits");
+    set(within(dialog).getByLabelText("Virtual DID"), "7009");
+    // The form opens on Queue with nothing picked.
+    await submit();
+    expect(toastError).toHaveBeenLastCalledWith("Target: choose where the calls go");
+    await pickOption(within(dialog).getByRole("combobox", { name: "Target" }), "800 — Sales");
+    await user.click(within(dialog).getByRole("checkbox", { name: "Enable call-back form" }));
+    await submit();
+    expect(toastError).toHaveBeenLastCalledWith("Call-back prefixes: enter at least one prefix");
+    expect(toastError).toHaveBeenCalledTimes(5);
+    expect(apiPost).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+
+  it("edits a widget through PATCH, keeping what the form shows", async () => {
+    widgets = [
+      {
+        id: "wg1",
+        publicKey: "pk_live_1",
+        name: "Site",
+        number: "7001",
+        destType: "queue",
+        destId: "800",
+        allowedOrigins: ["shop.test"],
+        callbackEnabled: true,
+        callbackPrefixes: ["05", "90"],
+        enabled: true,
+      },
+    ];
+    apiPatch.mockResolvedValue({ id: "wg1", publicKey: "pk_live_1" });
+    renderPage(<IntegrationsPage />);
+    const user = ue();
+    const row = (await screen.findByText("Site")).closest("tr") as HTMLElement;
+    await user.click(within(row).getByRole("button", { name: "Edit" }));
+    const dialog = await screen.findByRole("dialog", { name: "Site" });
+    expect(within(dialog).getByLabelText("Name")).toHaveValue("Site");
+    expect(within(dialog).getByLabelText("Virtual DID")).toHaveValue("7001");
+    expect(within(dialog).getByLabelText("Allowed websites")).toHaveValue("shop.test");
+    expect(within(dialog).getByLabelText("Call-back prefixes")).toHaveValue("05, 90");
+    set(within(dialog).getByLabelText("Name"), "Site TR");
+    await user.click(within(dialog).getByRole("checkbox", { name: "Enabled" }));
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(apiPatch).toHaveBeenCalledWith("/api/v1/admin/widgets/wg1", {
+        name: "Site TR",
+        number: "7001",
+        destType: "queue",
+        destId: "800",
+        allowedOrigins: ["shop.test"],
+        callbackEnabled: true,
+        callbackPrefixes: ["05", "90"],
+        enabled: false,
+      }),
+    );
+    expect(apiPost).not.toHaveBeenCalled();
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Saved"));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    await waitFor(() => expect(refetches("/api/v1/admin/widgets")).toBe(2));
+  });
+
+  it("shows a retry notice when the widgets fail to load", async () => {
+    let fail = true;
+    const base = apiGet.getMockImplementation()!;
+    apiGet.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/admin/widgets" && fail) throw new Error("boom");
+      return base(path);
+    });
+    renderPage(<IntegrationsPage />);
+    const alert = await screen.findByRole("alert");
+    expect(screen.getAllByRole("table")).toHaveLength(2);
+    fail = false;
+    await ue().click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("pk_live_1")).toBeInTheDocument();
   });
 
   it("shows the embed code and copies it", async () => {
@@ -237,7 +411,6 @@ describe("IntegrationsPage widgets", () => {
     const dialog = await screen.findByRole("dialog", { name: "Site" });
     const code = `<script src="${window.location.origin}/widget.js" data-widget="pk_live_1" async></script>`;
     expect(within(dialog).getByText(code)).toBeInTheDocument();
-    expect(within(dialog).getByText(/· DID/)).toHaveTextContent("7001");
     stubClipboard();
     fireEvent.click(within(dialog).getByRole("button", { name: "Copy embed" }));
     expect(writeText).toHaveBeenCalledWith(code);
@@ -264,11 +437,15 @@ describe("IntegrationsPage widgets", () => {
     renderPage(<IntegrationsPage />);
     const row = (await screen.findByText("Site")).closest("tr") as HTMLElement;
     await ue().click(within(row).getByRole("button", { name: "Delete" }));
-    await waitFor(() => expect(toastMessage).toHaveBeenCalledWith("Widget deleted"));
+    await screen.findByRole("alertdialog");
+    expect(apiDelete).not.toHaveBeenCalled();
+    expect(await confirmDelete()).toContain("widget Site");
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Widget deleted"));
     expect(apiDelete).toHaveBeenCalledWith("/api/v1/admin/widgets/wg1");
     apiDelete.mockRejectedValueOnce(new Error("busy"));
     await ue().click(within(row).getByRole("button", { name: "Delete" }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Error: busy"));
+    await confirmDelete();
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("busy"));
   });
 });
 
@@ -346,6 +523,64 @@ describe("IntegrationsPage API keys", () => {
 
     await user.click(within(reveal).getByRole("button", { name: "Done" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  });
+
+  it("refuses a key whose name is blank", async () => {
+    renderPage(<IntegrationsPage />);
+    await ue().click(await screen.findByRole("button", { name: "Add key" }));
+    const dialog = await screen.findByRole("dialog", { name: "Add key" });
+    set(within(dialog).getByLabelText("Key name"), "   ");
+    await ue().click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Key name: enter a name"));
+    expect(apiPost).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog", { name: "Add key" })).toBeInTheDocument();
+  });
+
+  it("refuses an allowed-IP entry that is not an address and names it", async () => {
+    apiPost.mockResolvedValue({});
+    renderPage(<IntegrationsPage />);
+    const user = ue();
+    await user.click(await screen.findByRole("button", { name: "Add key" }));
+    const dialog = await screen.findByRole("dialog", { name: "Add key" });
+    set(within(dialog).getByLabelText("Key name"), "CRM");
+    set(within(dialog).getByLabelText("Allowed IPs"), "10.0.0.5\noffice-vpn\n192.168.1.0/24");
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith("Allowed IPs: office-vpn is not an IP address or CIDR range"),
+    );
+    expect(apiPost).not.toHaveBeenCalled();
+
+    set(within(dialog).getByLabelText("Allowed IPs"), "10.0.0.5\n2001:db8::/32");
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(apiPost).toHaveBeenCalled());
+    expect(apiPost.mock.calls[0]![1]).toMatchObject({ allowedIps: ["10.0.0.5", "2001:db8::/32"] });
+  });
+
+  it.each([
+    ["10.0.0.5", true],
+    ["192.168.1.0/24", true],
+    ["0.0.0.0/0", true],
+    ["2001:db8::1", true],
+    ["::1", true],
+    ["::", true],
+    ["2001:db8::/32", true],
+    ["2001:0db8:0000:0000:0000:0000:0000:0001", true],
+    ["fe80::1/128", true],
+    ["256.1.1.1", false],
+    ["10.0.0", false],
+    ["10.0.0.5/33", false],
+    ["10.0.0.5/", false],
+    ["10.0.0.5/8/8", false],
+    ["office-vpn", false],
+    ["example.com", false],
+    ["2001:db8::1::2", false],
+    ["2001:db8:1", false],
+    ["1:2:3:4:5:6:7:8::", false],
+    ["2001:db8::12345", false],
+    ["2001:db8::/129", false],
+    ["", false],
+  ])("isIpOrCidr(%j) is %s", (value, expected) => {
+    expect(isIpOrCidr(value)).toBe(expected);
   });
 
   it("rejects a limit that is not a positive whole number", async () => {
@@ -514,7 +749,9 @@ describe("IntegrationsPage API keys", () => {
       await screen.findByRole("dialog", { name: "Edit" });
       // The modal makes the page inert; click the row button directly.
       fireEvent.click(within(row).getByRole("button", { name: "Revoke", hidden: true }));
+      expect(await confirmDelete()).toContain("API key CRM");
       await waitFor(() => expect(apiDelete).toHaveBeenCalledWith("/api/v1/admin/api-keys/k1"));
+      await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("API key revoked"));
       await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
       await waitFor(() => expect(refetches("/api/v1/admin/api-keys")).toBe(2));
     });
@@ -526,7 +763,8 @@ describe("IntegrationsPage API keys", () => {
       await ue().click(screen.getByRole("button", { name: "Add key" }));
       await screen.findByRole("dialog", { name: "Add key" });
       fireEvent.click(within(row).getByRole("button", { name: "Revoke", hidden: true }));
-      await waitFor(() => expect(toastError).toHaveBeenCalledWith("Error: in use"));
+      await confirmDelete();
+      await waitFor(() => expect(toastError).toHaveBeenCalledWith("in use"));
       expect(screen.getByRole("dialog", { name: "Add key" })).toBeInTheDocument();
     });
 
@@ -537,12 +775,32 @@ describe("IntegrationsPage API keys", () => {
       const row = (await screen.findByText("Legacy")).closest("tr") as HTMLElement;
       const btn = within(row).getByRole("button", { name: "Revoke" });
       await ue().click(btn);
+      // Nothing is revoked until the question is answered.
+      await screen.findByRole("alertdialog");
+      expect(apiDelete).not.toHaveBeenCalled();
+      await confirmDelete();
       await waitFor(() => expect(btn).toBeDisabled());
       fireEvent.click(btn);
       // Even a handler call that gets past `disabled` is refused.
       invokeClick(btn);
       expect(apiDelete).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
       resolve({});
+    });
+
+    it("shows a retry notice when the keys fail to load", async () => {
+      let fail = true;
+      const base = apiGet.getMockImplementation()!;
+      apiGet.mockImplementation(async (path: string) => {
+        if (path === "/api/v1/admin/api-keys" && fail) throw new Error("boom");
+        return base(path);
+      });
+      renderPage(<IntegrationsPage />);
+      const alert = await screen.findByRole("alert");
+      expect(screen.queryByText("No API keys yet.")).not.toBeInTheDocument();
+      fail = false;
+      await ue().click(within(alert).getByRole("button", { name: "Try again" }));
+      expect(await screen.findByText("CRM")).toBeInTheDocument();
     });
   });
 });

@@ -18,8 +18,15 @@ import {
 import { requireAdmin } from "../lib/auth.js";
 import { writeAudit } from "../lib/audit.js";
 import { encrypt, randomSecret, scryptHash } from "../lib/crypto.js";
-import { csvCell } from "../lib/csv.js";
-import { tryReloadAsterisk, writeAsteriskConfig } from "../asterisk/config-writer.js";
+import { CSV_BOM, csvCell, parseCsv } from "../lib/csv.js";
+import { forwardingRulesError } from "../lib/forwarding-rules.js";
+import { describeReferences, findReferences } from "../lib/object-refs.js";
+import { dropSipContacts } from "../lib/sip-contacts.js";
+import {
+  tryReloadAsterisk,
+  webrtcEndpointId,
+  writeAsteriskConfig,
+} from "../asterisk/config-writer.js";
 import { ari } from "../asterisk/ari.js";
 
 /**
@@ -59,37 +66,30 @@ export async function dialNumberConflict(
 }
 
 /**
- * Splits one CSV line into cells, honouring the quoting `csvCell` writes on
- * export ("a, b" and doubled quotes), so an exported file imports unchanged.
+ * Stored for a period the admin left without a limit. The columns are NOT NULL
+ * and the outbound check compares used minutes against them, so "no limit" is
+ * a ceiling that cannot be reached (about 4000 years of talk time).
  */
-export function parseCsvLine(line: string): string[] {
-  const cells: string[] = [];
-  let cur = "";
-  let quoted = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (quoted) {
-      if (ch === '"' && line[i + 1] === '"') {
-        cur += '"';
-        i++;
-      } else if (ch === '"') {
-        quoted = false;
-      } else {
-        cur += ch;
-      }
-    } else if (ch === '"' && cur.trim() === "") {
-      cur = "";
-      quoted = true;
-    } else if (ch === ",") {
-      cells.push(cur);
-      cur = "";
-    } else {
-      cur += ch;
-    }
-  }
-  cells.push(cur);
-  return cells.map((c) => c.trim());
+export const NO_SPEND_LIMIT = 2147483647;
+
+/** Why `bossId` cannot be the boss of extension `selfId`, or null when it can. */
+async function bossLinkError(bossId: string, selfId?: string): Promise<string | null> {
+  const [boss] =
+    bossId === selfId
+      ? []
+      : await db.select({ id: extensions.id }).from(extensions).where(eq(extensions.id, bossId));
+  return boss ? null : "bossSecretaryOf must name another existing extension";
 }
+
+/** true/1 and false/0 from a CSV flag cell; an absent or empty cell says nothing. */
+function csvFlag(cell: string | undefined, whenOther: boolean): boolean | undefined {
+  if (cell === undefined || cell === "") return undefined;
+  if (cell === "true" || cell === "1") return true;
+  if (cell === "false" || cell === "0") return false;
+  return whenOther;
+}
+
+const CSV_COLUMNS = ["number", "name", "email", "dnd", "portalenabled"];
 
 /** Portal hash + SIP secret from the one extension password. */
 export function extensionCredentials(password: string) {
@@ -124,6 +124,8 @@ export async function adminExtensionRoutes(app: FastifyInstance) {
     const body = ExtensionCreateSchema.parse(req.body);
     const conflict = await dialNumberConflict(body.number);
     if (conflict) return reply.code(409).send({ error: conflict });
+    const bossError = body.bossSecretaryOf ? await bossLinkError(body.bossSecretaryOf) : null;
+    if (bossError) return reply.code(400).send({ error: bossError });
     // One password for portal and SIP; generated when the admin leaves it empty.
     const portalPassword = body.portalPassword ?? randomSecret(12);
     const [row] = await db
@@ -140,6 +142,7 @@ export async function adminExtensionRoutes(app: FastifyInstance) {
         callPermissions: body.callPermissions,
         mobileForwardAllowed: body.mobileForwardAllowed,
         dnd: body.dnd,
+        bossSecretaryOf: body.bossSecretaryOf,
       })
       .returning();
     await writeAudit({
@@ -177,6 +180,11 @@ export async function adminExtensionRoutes(app: FastifyInstance) {
     if (!actor) return;
     const { id } = req.params as { id: string };
     const body = onlyGiven(ExtensionUpdateSchema.parse(req.body), req.body);
+    // Unknown id first: nothing below may run, or answer, for a missing extension.
+    const [current] = await db.select({ id: extensions.id }).from(extensions).where(eq(extensions.id, id));
+    if (!current) return reply.code(404).send({ error: "Not found" });
+    const bossError = body.bossSecretaryOf ? await bossLinkError(body.bossSecretaryOf, id) : null;
+    if (bossError) return reply.code(400).send({ error: bossError });
     const patch: Record<string, unknown> = { updatedAt: new Date() };
     if (body.name !== undefined) patch.name = body.name;
     if (body.email !== undefined) patch.email = body.email;
@@ -209,7 +217,6 @@ export async function adminExtensionRoutes(app: FastifyInstance) {
       .set(patch)
       .where(eq(extensions.id, id))
       .returning();
-    if (!row) return reply.code(404).send({ error: "Not found" });
     if (body.dnd !== undefined) {
       const { syncDndAstDb } = await import("../lib/astdb-dnd.js");
       await syncDndAstDb(row.number, body.dnd);
@@ -232,15 +239,39 @@ export async function adminExtensionRoutes(app: FastifyInstance) {
     const actor = await requireAdmin(req, reply);
     if (!actor) return;
     const { id } = req.params as { id: string };
-    await db.delete(extensions).where(eq(extensions.id, id));
+    const [ext] = await db
+      .select({ id: extensions.id, number: extensions.number, name: extensions.name })
+      .from(extensions)
+      .where(eq(extensions.id, id));
+    if (!ext) return reply.code(404).send({ error: "Not found" });
+    // Calls routed to a deleted extension would go nowhere: the admin has to
+    // repoint whatever still sends calls here first.
+    const usedBy = await findReferences("extension", id);
+    if (usedBy.length) {
+      return reply.code(409).send({
+        error: `Extension ${ext.number} is still used by: ${describeReferences(usedBy)}`,
+        usedBy,
+      });
+    }
+    // Memberships, devices, voicemail and its own forwarding rules go with the
+    // row (foreign keys); the spend limit has none, so it is removed here.
+    await db.transaction(async (tx) => {
+      await tx
+        .delete(spendLimits)
+        .where(and(eq(spendLimits.scope, "extension"), eq(spendLimits.scopeId, id)));
+      await tx.delete(extensions).where(eq(extensions.id, id));
+    });
     await writeAudit({
       actor,
       action: "extension.delete",
       objectType: "extension",
       objectId: id,
+      before: { number: ext.number, name: ext.name },
       ip: req.ip,
     });
     await tryReloadAsterisk();
+    // After the reload the endpoint is gone and the phone cannot register back.
+    await dropSipContacts([ext.number, webrtcEndpointId(ext.number)]);
     return { ok: true };
   });
 
@@ -257,18 +288,23 @@ export async function adminExtensionRoutes(app: FastifyInstance) {
         error: "Mobile/external forward not allowed for this extension (enable Mobile forward OK)",
       });
     }
-    await db.delete(extensionForwarding).where(eq(extensionForwarding.extensionId, id));
-    if (rules.length) {
-      await db.insert(extensionForwarding).values(
-        rules.map((r) => ({
-          extensionId: id,
-          condition: r.condition,
-          ringSeconds: r.ringSeconds,
-          destType: r.destType,
-          destId: r.destId,
-        })),
-      );
-    }
+    const rulesError = await forwardingRulesError(id, rules);
+    if (rulesError) return reply.code(400).send({ error: rulesError });
+    // One transaction: a rule set the database refuses must not wipe the saved one.
+    await db.transaction(async (tx) => {
+      await tx.delete(extensionForwarding).where(eq(extensionForwarding.extensionId, id));
+      if (rules.length) {
+        await tx.insert(extensionForwarding).values(
+          rules.map((r) => ({
+            extensionId: id,
+            condition: r.condition,
+            ringSeconds: r.ringSeconds,
+            destType: r.destType,
+            destId: r.destId,
+          })),
+        );
+      }
+    });
     await writeAudit({
       actor,
       action: "extension.forwarding",
@@ -277,8 +313,8 @@ export async function adminExtensionRoutes(app: FastifyInstance) {
       after: rules,
       ip: req.ip,
     });
-    const { tryReloadAsterisk } = await import("../asterisk/config-writer.js");
-    void tryReloadAsterisk();
+    // Awaited like every other extension change: a 200 means calls already follow the rules.
+    await tryReloadAsterisk();
     return { ok: true };
   });
 
@@ -293,7 +329,6 @@ export async function adminExtensionRoutes(app: FastifyInstance) {
       .where(eq(extensions.id, id))
       .returning({ id: extensions.id });
     if (!row) return reply.code(404).send({ error: "Not found" });
-    void tryReloadAsterisk();
     await writeAudit({
       actor,
       action: "extension.reset_password",
@@ -301,6 +336,8 @@ export async function adminExtensionRoutes(app: FastifyInstance) {
       objectId: id,
       ip: req.ip,
     });
+    // Awaited: the phone is given this password now, so Asterisk must accept it.
+    await tryReloadAsterisk();
     return { portalPassword };
   });
 
@@ -308,17 +345,19 @@ export async function adminExtensionRoutes(app: FastifyInstance) {
     const actor = await requireAdmin(req, reply);
     if (!actor) return;
     const { id } = req.params as { id: string };
+    const [ext] = await db.select({ id: extensions.id }).from(extensions).where(eq(extensions.id, id));
+    if (!ext) return reply.code(404).send({ error: "Not found" });
     const [row] = await db
       .select()
       .from(spendLimits)
       .where(and(eq(spendLimits.scope, "extension"), eq(spendLimits.scopeId, id)))
       .limit(1);
-    return row
-      ? {
-          dailyLimitMinutes: row.dailyLimitMinutes,
-          monthlyLimitMinutes: row.monthlyLimitMinutes,
-        }
-      : { dailyLimitMinutes: null, monthlyLimitMinutes: null };
+    const shown = (minutes: number | undefined) =>
+      minutes === undefined || minutes === NO_SPEND_LIMIT ? null : minutes;
+    return {
+      dailyLimitMinutes: shown(row?.dailyLimitMinutes),
+      monthlyLimitMinutes: shown(row?.monthlyLimitMinutes),
+    };
   });
 
   app.put("/api/v1/admin/extensions/:id/spend-limit", async (req, reply) => {
@@ -337,34 +376,38 @@ export async function adminExtensionRoutes(app: FastifyInstance) {
       .where(eq(extensions.id, id))
       .limit(1);
     if (!ext) return reply.code(404).send({ error: "Not found" });
-    await db
-      .delete(spendLimits)
-      .where(and(eq(spendLimits.scope, "extension"), eq(spendLimits.scopeId, id)));
-    if (body.dailyLimitMinutes == null && body.monthlyLimitMinutes == null) {
-      return { ok: true, cleared: true };
-    }
-    await db.insert(spendLimits).values({
-      scope: "extension",
-      scopeId: id,
-      dailyLimitMinutes: body.dailyLimitMinutes ?? 1000,
-      monthlyLimitMinutes: body.monthlyLimitMinutes ?? 20000,
+    const cleared = body.dailyLimitMinutes == null && body.monthlyLimitMinutes == null;
+    await db.transaction(async (tx) => {
+      await tx
+        .delete(spendLimits)
+        .where(and(eq(spendLimits.scope, "extension"), eq(spendLimits.scopeId, id)));
+      if (cleared) return;
+      // null is "no limit for this period", never a silent default.
+      await tx.insert(spendLimits).values({
+        scope: "extension",
+        scopeId: id,
+        dailyLimitMinutes: body.dailyLimitMinutes ?? NO_SPEND_LIMIT,
+        monthlyLimitMinutes: body.monthlyLimitMinutes ?? NO_SPEND_LIMIT,
+      });
     });
-    return { ok: true };
+    return cleared ? { ok: true, cleared: true } : { ok: true };
   });
 
   app.get("/api/v1/admin/extensions/export", async (req, reply) => {
     const actor = await requireAdmin(req, reply);
     if (!actor) return;
-    const rows = await db.select().from(extensions);
+    const rows = await db.select().from(extensions).orderBy(extensions.number);
     const header = "number,name,email,dnd,portalEnabled\n";
+    // The mark and the charset make spreadsheets read Turkish letters as UTF-8.
     const csv =
+      CSV_BOM +
       header +
       rows
         .map((r) =>
           [r.number, r.name, r.email ?? "", r.dnd, r.portalEnabled].map(csvCell).join(","),
         )
         .join("\n");
-    reply.header("content-type", "text/csv");
+    reply.header("content-type", "text/csv; charset=utf-8");
     reply.header("content-disposition", "attachment; filename=extensions.csv");
     return csv;
   });
@@ -373,11 +416,19 @@ export async function adminExtensionRoutes(app: FastifyInstance) {
     const actor = await requireAdmin(req, reply);
     if (!actor) return;
     const body = z.object({ csv: z.string().min(1) }).parse(req.body);
-    const lines = body.csv
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    const start = lines[0]?.toLowerCase().startsWith("number") ? 1 : 0;
+    const records = parseCsv(body.csv);
+    // With a header row the columns are found by name; without one they are
+    // in export order. A column the file does not carry is `undefined` below
+    // and leaves that field of an existing extension as it is.
+    const head = records[0]?.map((c) => c.toLowerCase()) ?? [];
+    const hasHeader = head.includes("number");
+    // Headerless rows start with the extension number. Anything else (prose,
+    // JSON, another export) would be counted as rejected rows and answered
+    // like an import that found nothing to do.
+    if (!hasHeader && !/^\d+$/.test(head[0] ?? "")) {
+      return reply.code(400).send({ error: "This is not an extensions CSV file" });
+    }
+    const columns = hasHeader ? head : CSV_COLUMNS;
     let created = 0;
     let updated = 0;
     // Same contract as the create route: rows that would fail
@@ -388,11 +439,12 @@ export async function adminExtensionRoutes(app: FastifyInstance) {
     // Passwords for extensions created by this import. One password serves both
     // the portal login and the SIP registration, so they are generated together.
     const credentials: Array<{ number: string; portalPassword: string }> = [];
-    for (const line of lines.slice(start)) {
-      const [number, name, email, dnd, portalEnabled] = parseCsvLine(line);
+    for (const record of records.slice(hasHeader ? 1 : 0)) {
+      const cell = (column: string): string | undefined => record[columns.indexOf(column)];
+      const email = cell("email");
       const row = importRowSchema.safeParse({
-        number,
-        name: name ?? "",
+        number: cell("number"),
+        name: cell("name") ?? "",
         email: email || null,
       });
       if (!row.success) {
@@ -401,15 +453,17 @@ export async function adminExtensionRoutes(app: FastifyInstance) {
       }
       const rowNumber = row.data.number;
       const rowName = row.data.name;
+      const dnd = csvFlag(cell("dnd"), false);
+      const portalEnabled = csvFlag(cell("portalenabled"), true);
       const existing = await db.select().from(extensions).where(eq(extensions.number, rowNumber));
       if (existing[0]) {
         await db
           .update(extensions)
           .set({
             name: rowName,
-            email: email || null,
-            dnd: dnd === "true" || dnd === "1",
-            portalEnabled: portalEnabled !== "false" && portalEnabled !== "0",
+            ...(email !== undefined && { email: email || null }),
+            ...(dnd !== undefined && { dnd }),
+            ...(portalEnabled !== undefined && { portalEnabled }),
             updatedAt: new Date(),
           })
           .where(eq(extensions.id, existing[0].id));
@@ -427,8 +481,8 @@ export async function adminExtensionRoutes(app: FastifyInstance) {
           name: rowName,
           email: email || null,
           ...extensionCredentials(portalPassword),
-          dnd: dnd === "true" || dnd === "1",
-          portalEnabled: portalEnabled !== "false" && portalEnabled !== "0",
+          dnd: dnd ?? false,
+          portalEnabled: portalEnabled ?? true,
         });
         created++;
         credentials.push({ number: rowNumber, portalPassword });

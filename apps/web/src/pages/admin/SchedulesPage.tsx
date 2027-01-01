@@ -8,6 +8,7 @@ import { DestPicker } from "../../components/DestPicker";
 import { Button, Checkbox, ConfirmDialog, IconBtn, Modal, PageHeader, SectionCard, SelectInput, TextField, usePendingAction } from "../../components/ui";
 import { tr } from "../../i18n";
 import { fmtDateTime, getSystemTimezone } from "../../lib/datetime";
+import { LoadError, useConfirmDelete } from "../../components/feedback";
 
 type Range = {
   id?: string;
@@ -58,6 +59,29 @@ const emptyRange = (): Range => ({
   endTime: "18:00",
   status: "open",
 });
+
+/** A range that ends at or before its start never matches a call. */
+function rangeBackwards(r: Range): boolean {
+  return r.endTime <= r.startTime;
+}
+
+/**
+ * A stored destination as the call runtime reads it: a missing type with a target
+ * is a flow (schedules saved before the type was stored); with no target either
+ * there is nowhere to send the call, which the form shows as Hangup.
+ */
+function storedDest(type: string | null | undefined, id: string | null | undefined): { type: string; id: string } {
+  if (type) return { type, id: id ?? "" };
+  return id ? { type: "flow", id } : { type: "hangup", id: "" };
+}
+
+/** What the schedule is doing right now, in the words a user would use. */
+const NOW_STATUS: Record<string, string> = {
+  open: "Open",
+  closed: "Closed",
+  lunch: "Lunch break",
+  holiday: "Holiday",
+};
 
 function DestFields({
   label,
@@ -111,6 +135,7 @@ export function SchedulesPage() {
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteId, setDeleteId] = useState<string | null>(null);
+  const { confirmDelete, dialog: holidayDeleteDialog } = useConfirmDelete();
 
   const list = useQuery({
     queryKey: ["schedules"],
@@ -136,14 +161,21 @@ export function SchedulesPage() {
         status: r.status === "lunch" ? "lunch" : "open",
       })),
     );
-    setOpenDestType(selected.openDestType ?? "queue");
-    setOpenDestId(selected.openDestId ?? "");
-    setLunchDestType(selected.lunchDestType ?? "flow");
-    setLunchDestId(selected.lunchDestId ?? "");
-    setClosedDestType(selected.closedDestType ?? "voicemail");
-    setClosedDestId(selected.closedDestId ?? "");
-    setHolidayDestType(selected.holidayDestType ?? "hangup");
-    setHolidayDestId(selected.holidayDestId ?? "");
+    // The form shows what calls actually do today, so that opening and saving an
+    // old schedule never changes its routing.
+    const open = storedDest(selected.openDestType, selected.openDestId);
+    const closed = storedDest(selected.closedDestType, selected.closedDestId);
+    // Lunch and holiday with no type of their own follow the closed destination.
+    const lunch = selected.lunchDestType ? storedDest(selected.lunchDestType, selected.lunchDestId) : closed;
+    const holiday = selected.holidayDestType ? storedDest(selected.holidayDestType, selected.holidayDestId) : closed;
+    setOpenDestType(open.type);
+    setOpenDestId(open.id);
+    setLunchDestType(lunch.type);
+    setLunchDestId(lunch.id);
+    setClosedDestType(closed.type);
+    setClosedDestId(closed.id);
+    setHolidayDestType(holiday.type);
+    setHolidayDestId(holiday.id);
     // An end time typed for one schedule must not carry over to the next.
     setOverrideUntilLocal("");
     // Keyed on the id only: a refetch (override change, window focus) must not
@@ -196,14 +228,16 @@ export function SchedulesPage() {
   const create = useMutation({
     mutationFn: () =>
       api.post<Schedule>("/api/v1/admin/schedules", {
-        name: newName || "Business hours",
+        name: newName.trim(),
         timezone: getSystemTimezone(),
         ranges: [
           { dayOfWeek: 1, startTime: "09:00", endTime: "12:30", status: "open" },
           { dayOfWeek: 1, startTime: "12:30", endTime: "13:30", status: "lunch" },
           { dayOfWeek: 1, startTime: "13:30", endTime: "18:00", status: "open" },
         ],
-        openDestType: "flow",
+        // Hangup is the one type that needs no target; the admin picks the real
+        // destinations in the editor that opens next.
+        openDestType: "hangup",
         closedDestType: "hangup",
       }),
     onSuccess: (row) => {
@@ -219,8 +253,11 @@ export function SchedulesPage() {
     mutationFn: (id: string) => api.delete(`/api/v1/admin/schedules/${id}`),
     onSuccess: () => {
       setSelectedId(null);
-      void qc.invalidateQueries({ queryKey: ["schedules"] });
-    },    onError: (e: Error) => toast.error(e.message),
+      toast.success(tr("Schedule deleted"));
+    },
+    onError: (e: Error) => toast.error(e.message),
+    // Also after a refusal: the schedule may already be gone, or still be in use.
+    onSettled: () => void qc.invalidateQueries({ queryKey: ["schedules"] }),
   });
 
   const addHoliday = useMutation({
@@ -281,6 +318,9 @@ export function SchedulesPage() {
           </Button>
         }
       >
+        {list.isError ? (
+          <LoadError onRetry={() => void list.refetch()} />
+        ) : (
         <table className="table">
           <thead>
             <tr>
@@ -312,6 +352,7 @@ export function SchedulesPage() {
             )}
           </tbody>
         </table>
+        )}
       </SectionCard>
 
       <Modal open={createOpen} onOpenChange={setCreateOpen} title={tr("Create schedule")}>
@@ -323,6 +364,10 @@ export function SchedulesPage() {
           onSubmit={(e) => {
             e.preventDefault();
             if (create.isPending) return;
+            if (!newName.trim()) {
+              toast.error(tr("Enter a name for the schedule."));
+              return;
+            }
             create.mutate();
           }}
         >
@@ -451,6 +496,7 @@ export function SchedulesPage() {
                         className="input mt-1 font-mono"
                         type="time"
                         value={r.startTime}
+                        aria-invalid={rangeBackwards(r) || undefined}
                         onChange={(e) => updateRange(i, { startTime: e.target.value })}
                       />
                     </label>
@@ -460,6 +506,7 @@ export function SchedulesPage() {
                         className="input mt-1 font-mono"
                         type="time"
                         value={r.endTime}
+                        aria-invalid={rangeBackwards(r) || undefined}
                         onChange={(e) => updateRange(i, { endTime: e.target.value })}
                       />
                     </label>
@@ -586,7 +633,11 @@ export function SchedulesPage() {
               </Button>
             </form>
             <ul className="space-y-1 text-sm">
-              {scheduleHolidays.length === 0 ? (
+              {holidaysQ.isError ? (
+                <li>
+                  <LoadError onRetry={() => void holidaysQ.refetch()} />
+                </li>
+              ) : scheduleHolidays.length === 0 ? (
                 <li className="text-[var(--text-muted)]">—</li>
               ) : (
                 scheduleHolidays.map((h) => (
@@ -603,14 +654,18 @@ export function SchedulesPage() {
                       type="button"
                       pending={actions.isPending(`holiday:${h.id}`)}
                       onClick={() =>
-                        void actions.run(`holiday:${h.id}`, async () => {
-                          try {
-                            await api.delete(`/api/v1/admin/holidays/${h.id}`);
+                        confirmDelete(tr("holiday {{v0}} — {{v1}}", { v0: h.date, v1: h.name }), () =>
+                          actions.run(`holiday:${h.id}`, async () => {
+                            try {
+                              await api.delete(`/api/v1/admin/holidays/${h.id}`);
+                              toast.success(tr("Holiday deleted"));
+                            } catch (e) {
+                              toast.error((e as Error).message);
+                            }
+                            // Also after a refusal: the holiday may already be gone.
                             void qc.invalidateQueries({ queryKey: ["holidays"] });
-                          } catch (e) {
-                            toast.error(String(e));
-                          }
-                        })
+                          }),
+                        )
                       }
                     >
                       {t("common.delete")}
@@ -627,7 +682,19 @@ export function SchedulesPage() {
               type="button"
               pending={save.isPending}
               onClick={() => {
-                if (!save.isPending) save.mutate();
+                if (save.isPending) return;
+                if (!name.trim()) {
+                  toast.error(tr("Enter a name for the schedule."));
+                  return;
+                }
+                const bad = ranges.findIndex(rangeBackwards);
+                if (bad !== -1) {
+                  toast.error(
+                    tr("Weekly hours, row {{v0}}: the end time must be after the start time.", { v0: bad + 1 }),
+                  );
+                  return;
+                }
+                save.mutate();
               }}
             >
               {t("common.save")}
@@ -639,6 +706,7 @@ export function SchedulesPage() {
         </div>
         </Modal>
       )}
+      {holidayDeleteDialog}
       <ConfirmDialog
         open={deleteOpen && !!deleteId}
         onOpenChange={(open) => {
@@ -669,7 +737,7 @@ function ScheduleNowStatus({ scheduleId }: { scheduleId: string }) {
   return (
     <p className="text-sm text-[var(--text-muted)]">
       {tr("Now:")}{" "}
-      <span className="badge font-medium text-[var(--text)]">{status.data?.status ?? "…"}</span>
+      <span className="badge font-medium text-[var(--text)]">{status.data ? (NOW_STATUS[status.data.status] ? tr(NOW_STATUS[status.data.status]!) : status.data.status) : "…"}</span>
     </p>
   );
 }

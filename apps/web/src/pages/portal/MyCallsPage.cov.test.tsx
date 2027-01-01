@@ -8,7 +8,11 @@ const get = vi.fn();
 vi.mock("../../lib/api", () => ({
   api: { get: (...a: unknown[]) => get(...a), post: vi.fn(async () => ({})) },
 }));
-vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (k: string) => k }) }));
+// The shared load-error block imports the real i18n module, which needs the real initReactI18next.
+vi.mock("react-i18next", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("react-i18next")>();
+  return { ...actual, useTranslation: () => ({ t: (k: string) => k }) };
+});
 
 import { MyCallsPage } from "./MyCallsPage";
 
@@ -32,8 +36,8 @@ describe("MyCallsPage missed tab", () => {
     );
     await waitFor(() => expect(get).toHaveBeenCalledWith("/api/v1/me/missed-calls"));
     await waitFor(() => expect(client.getQueryState(["my-missed"])?.status).toBe("error"));
-    await userEvent.click(screen.getByRole("button", { name: "Missed" }));
-    expect(screen.queryByText("Pending missed")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "portal.callsMissed" }));
+    expect(screen.queryByText("portal.callsPendingMissed")).toBeNull();
     expect(await screen.findByText(/555/)).toBeInTheDocument();
     expect(screen.queryByText(/556/)).toBeNull();
   });

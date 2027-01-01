@@ -202,6 +202,15 @@ describe("POST /api/v1/admin/flows/:id/rollback", () => {
   });
 });
 
+/** The export is sent as a stream of CSV text. */
+async function exportedCsv(): Promise<string> {
+  const reply = fakeReply();
+  await cdrExport!({ query: {} }, reply);
+  let text = "";
+  for await (const chunk of reply.body as AsyncIterable<string>) text += chunk;
+  return text;
+}
+
 describe("GET /api/v1/admin/cdr/export", () => {
   it("neutralizes formula-leading caller data in the CSV", async () => {
     // PSTN caller ID is attacker-controlled: `=…` in a cell becomes a live
@@ -217,7 +226,7 @@ describe("GET /api/v1/admin/cdr/export", () => {
       billsec: 8,
       dndFlag: false,
     });
-    const body = (await cdrExport!({ query: {} }, fakeReply())) as string;
+    const body = await exportedCsv();
     // Caller is the 4th field; the formula-leading cell must carry the
     // neutralizing apostrophe (a raw "=1+1" cell would execute in Excel).
     expect(body.split("\n")[1]).toContain(",'=1+1,");
@@ -235,7 +244,7 @@ describe("GET /api/v1/admin/cdr/export", () => {
       billsec: 8,
       dndFlag: false,
     });
-    const body = (await cdrExport!({ query: {} }, fakeReply())) as string;
+    const body = await exportedCsv();
     const line = body.split("\n")[1]!;
     // Exactly one data line despite the comma/quote in the caller cell.
     expect(body.trim().split("\n")).toHaveLength(2);
@@ -254,7 +263,7 @@ describe("GET /api/v1/admin/cdr/export", () => {
       billsec: 25,
       dndFlag: false,
     });
-    const body = (await cdrExport!({ query: {} }, fakeReply())) as string;
+    const body = await exportedCsv();
     expect(body.split("\n")[1]).toContain(",201,05321112233,");
   });
 });

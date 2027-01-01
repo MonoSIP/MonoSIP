@@ -15,12 +15,16 @@ import { api } from "../../lib/api";
 import { Button, PageHeader, SectionCard, TextField } from "../../components/ui";
 import { LiveDot } from "../../components/motion";
 import { tr } from "../../i18n";
+import { LoadError } from "../../components/feedback";
 import { pbxLocalToIso } from "../../lib/datetime";
 
 export function ReportsPage() {
   const { t } = useTranslation();
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
+  // Both values come from datetime-local inputs, which sort as plain text. A
+  // reversed range is not sent: every report would come back as zeros.
+  const rangeInvalid = !!from && !!to && from > to;
   const rangeQs = () => {
     // PBX wall-clock like every other time filter (CDR, recordings); the
     // browser zone may differ. A malformed value is dropped instead of
@@ -35,6 +39,7 @@ export function ReportsPage() {
   };
   const summary = useQuery({
     queryKey: ["report-summary", from, to],
+    enabled: !rangeInvalid,
     queryFn: () =>
       api.get<{
         total: number;
@@ -48,6 +53,7 @@ export function ReportsPage() {
   });
   const byExt = useQuery({
     queryKey: ["report-ext", from, to],
+    enabled: !rangeInvalid,
     queryFn: () =>
       api.get<Array<{ extension: string; total: number; talk: number }>>(
         `/api/v1/admin/reports/extensions${rangeQs()}`,
@@ -55,6 +61,7 @@ export function ReportsPage() {
   });
   const byQueue = useQuery({
     queryKey: ["report-queues", from, to],
+    enabled: !rangeInvalid,
     queryFn: () =>
       api.get<
         Array<{
@@ -68,6 +75,7 @@ export function ReportsPage() {
   });
   const ivr = useQuery({
     queryKey: ["report-ivr", from, to],
+    enabled: !rangeInvalid,
     queryFn: () =>
       api.get<{
         items: Array<{ digit: string; count: number }>;
@@ -76,6 +84,7 @@ export function ReportsPage() {
   });
   const quality = useQuery({
     queryKey: ["report-quality", from, to],
+    enabled: !rangeInvalid,
     queryFn: () =>
       api.get<{ total: number; avgMos: number; avgJitter: number; avgLoss: number }>(
         `/api/v1/admin/reports/quality${rangeQs()}`,
@@ -111,8 +120,16 @@ export function ReportsPage() {
             onChange={(e) => setTo(e.target.value)}
           />
         </div>
+        {rangeInvalid ? (
+          <p role="alert" className="mt-2 text-sm text-[var(--danger,#dc2626)]">
+            {tr("The From date must be before the To date.")}
+          </p>
+        ) : null}
       </SectionCard>
       <SectionCard title={tr("Summary")} icon={Phone} tone="cyan">
+        {summary.isError ? (
+          <LoadError onRetry={() => void summary.refetch()} />
+        ) : (
         <div className="grid gap-4 sm:grid-cols-3 lg:grid-cols-6">
           {[
             ["Total", summary.data?.total ?? 0],
@@ -128,8 +145,12 @@ export function ReportsPage() {
             </div>
           ))}
         </div>
+        )}
       </SectionCard>
       <SectionCard title={tr("Voice quality")} icon={Gauge} tone="blue">
+        {quality.isError ? (
+          <LoadError onRetry={() => void quality.refetch()} />
+        ) : (
         <div className="grid gap-4 sm:grid-cols-4">
           {qualityTotal === 0 ? (
             <p className="col-span-full text-sm text-[var(--text-muted)]">
@@ -149,8 +170,12 @@ export function ReportsPage() {
             ))
           )}
         </div>
+        )}
       </SectionCard>
       <SectionCard title={tr("By queue")} icon={ListOrdered} tone="cyan" flush>
+        {byQueue.isError ? (
+          <LoadError onRetry={() => void byQueue.refetch()} />
+        ) : (
         <table className="table">
           <thead>
             <tr>
@@ -179,8 +204,12 @@ export function ReportsPage() {
             )}
           </tbody>
         </table>
+        )}
       </SectionCard>
       <SectionCard title={tr("By extension")} icon={Hash} tone="blue" flush>
+        {byExt.isError ? (
+          <LoadError onRetry={() => void byExt.refetch()} />
+        ) : (
         <table className="table">
           <thead>
             <tr>
@@ -201,9 +230,13 @@ export function ReportsPage() {
               ))}
           </tbody>
         </table>
+        )}
       </SectionCard>
       <div className="grid gap-6 lg:grid-cols-2">
         <SectionCard title={tr("IVR DTMF")} icon={Radio} tone="coral" flush>
+          {ivr.isError ? (
+            <LoadError onRetry={() => void ivr.refetch()} />
+          ) : (
           <table className="table">
             <thead>
               <tr>
@@ -226,8 +259,12 @@ export function ReportsPage() {
               )}
             </tbody>
           </table>
+          )}
         </SectionCard>
         <SectionCard title={tr("IVR hangup location")} icon={Radio} tone="coral" flush>
+          {ivr.isError ? (
+            <LoadError onRetry={() => void ivr.refetch()} />
+          ) : (
           <table className="table">
             <thead>
               <tr>
@@ -250,6 +287,7 @@ export function ReportsPage() {
               )}
             </tbody>
           </table>
+          )}
         </SectionCard>
       </div>
     </div>

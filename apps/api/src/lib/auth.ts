@@ -3,6 +3,7 @@ import type { FastifyRequest, FastifyReply } from "fastify";
 import { db } from "../db/client.js";
 import { sessions, admins, extensions } from "../db/schema.js";
 import { randomSecret, scryptVerify } from "./crypto.js";
+import { adoptPublicIdentityFromHost } from "./public-identity.js";
 import { authenticator } from "otplib";
 
 export type Actor =
@@ -76,6 +77,12 @@ export async function requireAdmin(
     reply.code(401).send({ error: "Unauthorized" });
     return null;
   }
+  // A zero-config install learns its public host from the address the admin uses.
+  // Only here, after the session check: the Host of an anonymous request is
+  // attacker-chosen, and adopting it pointed softphones and phone provisioning at
+  // any name the first stranger sent. req.hostname honours X-Forwarded-Host only
+  // from a trusted proxy.
+  adoptPublicIdentityFromHost(req.hostname);
   return actor;
 }
 

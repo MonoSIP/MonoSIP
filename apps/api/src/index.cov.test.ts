@@ -307,22 +307,13 @@ describe("main() boot wiring", () => {
 });
 
 describe("main() HTTP behaviour", () => {
-  it("adopts the public host from X-Forwarded-Host (first value) or Host on every request", async () => {
+  it("runs the admin IP guard on every request and never adopts a host from an anonymous one", async () => {
     const a = await boot();
-    await a.inject({ url: "/api/v1/ping", headers: { host: "pbx.local", "x-forwarded-host": "pbx.example.com" } });
-    expect(h.adoptHost).toHaveBeenLastCalledWith("pbx.example.com");
-    // Repeated X-Forwarded-Host headers arrive joined; adoptPublicIdentityFromHost takes the first.
-    await a.inject({
-      url: "/api/v1/ping",
-      headers: { host: "pbx.local", "x-forwarded-host": ["first.example.com", "second.example.com"] as unknown as string },
-    });
-    expect(String(h.adoptHost.mock.lastCall?.[0]).split(",")[0]).toBe("first.example.com");
-    await a.inject({ url: "/api/v1/ping", headers: { host: "pbx.local", "x-forwarded-host": "" } });
-    expect(h.adoptHost).toHaveBeenLastCalledWith("pbx.local");
-    const res = await a.inject({ url: "/api/v1/ping", headers: { host: "pbx.local" } });
-    expect(h.adoptHost).toHaveBeenLastCalledWith("pbx.local");
+    await a.inject({ url: "/api/v1/ping", headers: { host: "pbx.local", "x-forwarded-host": "evil.example.test" } });
+    const res = await a.inject({ url: "/api/v1/ping", headers: { host: "evil.example.test" } });
     expect(res.json()).toEqual({ pong: true });
-    expect(h.enforceIp).toHaveBeenCalledTimes(4);
+    expect(h.adoptHost).not.toHaveBeenCalled();
+    expect(h.enforceIp).toHaveBeenCalledTimes(2);
   });
 
   it("stops the request when the admin IP guard rejects it", async () => {

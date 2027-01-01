@@ -28,7 +28,7 @@ vi.mock("../lib/ami.js", () => ({
 
 const { resolveActor } = await import("../lib/auth.js");
 const { fetchTrunkEndpointStatus } = await import("../lib/ami.js");
-const { wsRoutes } = await import("./ws.js");
+const { closeSocketsForSession, wsRoutes } = await import("./ws.js");
 
 type Msg = { type: string; payload: unknown; at: string };
 type FakeSocket = EventEmitter & { sent: Msg[]; closed: number; send: (s: string) => void; close: () => void };
@@ -242,5 +242,91 @@ describe("/ws auth failures", () => {
     };
     (await handler())(s, { headers: {} });
     await vi.waitFor(() => expect(warn).toHaveBeenCalled());
+  });
+});
+
+describe("/ws session end", () => {
+  const sessionListeners = () => ari.listenerCount("calls") + liveEvents.listenerCount("missed.new");
+
+  it("closes the socket at the next re-check once the session is gone, and sends it nothing more", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const before = sessionListeners();
+    const s = await connect(EXT);
+    s.sent.length = 0;
+
+    // Still valid at the first re-check: nothing happens.
+    vi.advanceTimersByTime(10_000);
+    await flush();
+    expect(s.closed).toBe(0);
+
+    // Logged out (or expired) before the second one.
+    vi.mocked(resolveActor).mockResolvedValue(null as never);
+    vi.advanceTimersByTime(10_000);
+    await flush();
+    // (One keep-alive ping went out at 15 s, while the session was still live.)
+    expect(s.sent.map((m) => [m.type, m.payload])).toEqual([
+      ["ping", {}],
+      ["error", { message: "Session ended" }],
+    ]);
+    expect(s.closed).toBe(1);
+    expect(sessionListeners()).toBe(before);
+
+    s.sent.length = 0;
+    liveEvents.emit("missed.new", { target: "101" });
+    vi.advanceTimersByTime(60_000);
+    await flush();
+    expect(s.sent).toEqual([]);
+    expect(s.closed).toBe(1);
+  });
+
+  it("keeps the socket when the re-check itself fails", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const s = await connect(EXT);
+    vi.mocked(resolveActor).mockRejectedValue(new Error("db down"));
+    vi.advanceTimersByTime(10_000);
+    await flush();
+    expect(s.closed).toBe(0);
+    liveEvents.emit("missed.new", { target: "101" });
+    expect(types(s)).toContain("missed.new");
+    s.emit("close");
+  });
+
+  it("a re-check that answers after the socket closed does nothing", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const s = await connect(EXT);
+    let answer!: (actor: null) => void;
+    vi.mocked(resolveActor).mockReturnValue(new Promise((resolve) => (answer = resolve)) as never);
+    vi.advanceTimersByTime(10_000);
+    s.emit("close");
+    s.sent.length = 0;
+    answer(null);
+    await flush();
+    expect(s.sent).toEqual([]);
+    expect(s.closed).toBe(0);
+  });
+
+  it("closeSocketsForSession drops every socket of that session at once", async () => {
+    const before = sessionListeners();
+    const a = await connect(EXT);
+    const b = await connect(EXT);
+    expect(closeSocketsForSession("another-session")).toBe(0);
+    expect(a.closed + b.closed).toBe(0);
+
+    expect(closeSocketsForSession("tok")).toBe(2);
+    for (const s of [a, b]) {
+      expect(s.sent.at(-1)).toMatchObject({ type: "error", payload: { message: "Session ended" } });
+      expect(s.closed).toBe(1);
+    }
+    expect(sessionListeners()).toBe(before);
+    expect(closeSocketsForSession("tok")).toBe(0);
+  });
+
+  it("a socket that closed on its own is no longer tracked", async () => {
+    const a = await connect(EXT);
+    const b = await connect(EXT);
+    a.emit("close");
+    expect(closeSocketsForSession("tok")).toBe(1);
+    expect(a.closed).toBe(0);
+    expect(b.closed).toBe(1);
   });
 });

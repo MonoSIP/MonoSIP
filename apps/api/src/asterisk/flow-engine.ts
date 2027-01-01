@@ -42,11 +42,80 @@ function edgeMatchesHandle(
   return e.sourceHandle === handle || e.label === handle;
 }
 
-export function validateFlow(flow: FlowJson): string[] {
+/** What a flow's nodes may point at: the ids (and numbers) that exist on this PBX. */
+export type FlowRefs = {
+  extensions: Set<string>;
+  queues: Set<string>;
+  ringGroups: Set<string>;
+  schedules: Set<string>;
+  flows: Set<string>;
+};
+
+export type ValidateFlowOptions = {
+  /** Id of the flow being validated, so a subflow node cannot call its own flow. */
+  selfId?: string;
+  /** When given, every node reference must exist in these sets. */
+  refs?: FlowRefs;
+};
+
+/** Which reference set a transfer destination of this type must be found in. */
+const TRANSFER_REF: Record<string, keyof FlowRefs | undefined> = {
+  extension: "extensions",
+  voicemail: "extensions",
+  queue: "queues",
+  ring_group: "ringGroups",
+  schedule: "schedules",
+  flow: "flows",
+};
+
+/** Everything flow nodes can reference, read in one go from the database. */
+export async function loadFlowRefs(): Promise<FlowRefs> {
+  const { db } = await import("../db/client.js");
+  const { extensions, flows, queues, ringGroups, schedules } = await import("../db/schema.js");
+  // Nodes saved by older designers hold a number where newer ones hold the id.
+  const idsAndNumbers = (rows: Array<{ id: string; number: string }>) =>
+    new Set(rows.flatMap((r) => [r.id, r.number]));
+  const ids = (rows: Array<{ id: string }>) => new Set(rows.map((r) => r.id));
+  return {
+    extensions: idsAndNumbers(
+      await db.select({ id: extensions.id, number: extensions.number }).from(extensions),
+    ),
+    queues: idsAndNumbers(await db.select({ id: queues.id, number: queues.number }).from(queues)),
+    ringGroups: idsAndNumbers(
+      await db.select({ id: ringGroups.id, number: ringGroups.number }).from(ringGroups),
+    ),
+    schedules: ids(await db.select({ id: schedules.id }).from(schedules)),
+    flows: ids(await db.select({ id: flows.id }).from(flows)),
+  };
+}
+
+/**
+ * Full check of a stored flow before it is reported valid or published: the
+ * graph rules of validateFlow plus self-reference and dangling references,
+ * which need the flow's own id and the database.
+ */
+export async function validateStoredFlow(flow: FlowJson, flowId: string): Promise<string[]> {
+  return validateFlow(flow, { selfId: flowId, refs: await loadFlowRefs() });
+}
+
+export function validateFlow(flow: FlowJson, opts: ValidateFlowOptions = {}): string[] {
   const errors: string[] = [];
+  const refs = opts.refs;
   const nodeIds = new Set(flow.nodes.map((n) => n.id));
-  const start = flow.nodes.find((n) => n.type === "start");
+  const starts = flow.nodes.filter((n) => n.type === "start");
+  const start = starts[0];
   if (!start) errors.push("Missing start node");
+  // The runtime enters at the first start node: a second one is dead weight
+  // the designer would take for a live entry point.
+  if (starts.length > 1) errors.push(`Flow has ${starts.length} start nodes; exactly one is allowed`);
+
+  // Edges address nodes by id: with two nodes sharing one, every edge to or
+  // from it is ambiguous and the runtime follows whichever comes first.
+  const seenIds = new Set<string>();
+  for (const node of flow.nodes) {
+    if (seenIds.has(node.id)) errors.push(`Duplicate node id ${node.id}`);
+    seenIds.add(node.id);
+  }
 
   for (const edge of flow.edges) {
     if (!nodeIds.has(edge.source) || !nodeIds.has(edge.target)) {
@@ -59,18 +128,32 @@ export function validateFlow(flow: FlowJson): string[] {
     const outs = flow.edges.filter((e) => e.source === node.id);
 
     // Terminal nodes need no exits
-    if (node.type === "hangup" || node.type === "voicemail") continue;
-
-    // Queue leaves Stasis — overflow is dialplan-owned
-    if (node.type === "queue") {
-      if (!data.queueNumber && !data.queueId) {
-        errors.push(`Queue node ${node.id} missing queueNumber`);
+    if (node.type === "hangup") continue;
+    if (node.type === "voicemail") {
+      const mailbox = String(data.extensionId ?? data.extension ?? "");
+      if (refs && mailbox && !refs.extensions.has(mailbox)) {
+        errors.push(`Voicemail node ${node.id} references an extension that does not exist`);
       }
       continue;
     }
 
-    if (node.type !== "start" && outs.length === 0) {
-      errors.push(`Node ${node.id} (${node.type}) has no exits`);
+    // Queue leaves Stasis — overflow is dialplan-owned
+    if (node.type === "queue") {
+      // Same precedence as the runtime: the number wins over the id.
+      const queue = String(data.queueNumber ?? data.queueId ?? "");
+      if (!queue) {
+        errors.push(`Queue node ${node.id} missing queueNumber`);
+      } else if (refs && !refs.queues.has(queue)) {
+        errors.push(`Queue node ${node.id} references a queue that does not exist`);
+      }
+      continue;
+    }
+
+    if (outs.length === 0) {
+      // A call entering a flow whose start leads nowhere is simply hung up.
+      errors.push(
+        node.type === "start" ? "The flow does nothing: connect Start to a step" : `Node ${node.id} (${node.type}) has no exits`,
+      );
     }
 
     let required: string[] | undefined = REQUIRED_EXITS[node.type];
@@ -130,13 +213,25 @@ export function validateFlow(flow: FlowJson): string[] {
       if (!outs.some((e) => edgeMatchesHandle(e, "return") || !e.sourceHandle)) {
         errors.push(`Subflow node ${node.id} missing "return" exit`);
       }
-      if (!data.flowId) errors.push(`Subflow node ${node.id} missing flowId`);
+      const target = String(data.flowId ?? "");
+      if (!target) errors.push(`Subflow node ${node.id} missing flowId`);
+      else if (target === (opts.selfId ?? (flow as FlowJson & { id?: string }).id)) {
+        errors.push("Subflow references the same flow (direct recursion)");
+      } else if (refs && !refs.flows.has(target)) {
+        errors.push(`Subflow node ${node.id} references a flow that does not exist`);
+      }
     }
 
     if (node.type === "transfer") {
       if (!data.destType) errors.push(`Transfer node ${node.id} missing destType`);
       if (data.destType && data.destType !== "hangup" && !data.destId) {
         errors.push(`Transfer node ${node.id} missing destId`);
+      }
+      const kind = TRANSFER_REF[String(data.destType)];
+      if (refs && kind && data.destId && !refs[kind].has(String(data.destId))) {
+        errors.push(
+          `Transfer node ${node.id} references ${String(data.destType).replace("_", " ")} ${String(data.destId)} that does not exist`,
+        );
       }
     }
 
@@ -156,8 +251,12 @@ export function validateFlow(flow: FlowJson): string[] {
       }
     }
 
-    if (node.type === "time_condition" && !data.scheduleId) {
-      errors.push(`Time condition node ${node.id} missing scheduleId`);
+    if (node.type === "time_condition") {
+      if (!data.scheduleId) {
+        errors.push(`Time condition node ${node.id} missing scheduleId`);
+      } else if (refs && !refs.schedules.has(String(data.scheduleId))) {
+        errors.push(`Time condition node ${node.id} references a schedule that does not exist`);
+      }
     }
   }
 
@@ -203,16 +302,6 @@ export function validateFlow(flow: FlowJson): string[] {
       }
       if (reachable.has(n.id) && !canReachTerminal(n.id) && outs.length > 0) {
         errors.push(`Node ${n.id} (${n.type}) cannot reach hangup/transfer/queue/voicemail`);
-      }
-    }
-
-    const selfId = (flow as FlowJson & { id?: string }).id;
-    for (const n of flow.nodes) {
-      if (n.type === "subflow") {
-        const fid = String((n.data as { flowId?: string })?.flowId ?? "");
-        if (selfId && fid === selfId) {
-          errors.push("Subflow references the same flow (direct recursion)");
-        }
       }
     }
   }

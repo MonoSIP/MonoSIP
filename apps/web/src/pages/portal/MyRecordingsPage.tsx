@@ -7,6 +7,7 @@ import { FileAudio, Pause, Play } from "lucide-react";
 import { api } from "../../lib/api";
 import { tr } from "../../i18n";
 import { Button, IconBtn, Modal, PageHeader, SectionCard } from "../../components/ui";
+import { LoadError } from "../../components/feedback";
 import { fmtDateTime } from "../../lib/datetime";
 
 export function MyRecordingsPage() {
@@ -49,20 +50,21 @@ export function MyRecordingsPage() {
     wsRef.current = ws;
     ws.on("ready", () => {
       if (!ws.getDuration() || ws.getDuration() < 0.05) {
-        setLoadError("Recording file is empty");
+        setLoadError(tr("Recording file is empty"));
         return;
       }
-      void ws.play().then(() => setIsPlaying(true)).catch((e) => {
-        setLoadError(String(e));
-        toast.error("Playback failed");
+      void ws.play().then(() => setIsPlaying(true)).catch(() => {
+        // The browser's own refusal text is technical and English; the user needs only the outcome.
+        setLoadError(tr("Playback failed"));
+        toast.error(tr("Playback failed"));
       });
     });
     ws.on("play", () => setIsPlaying(true));
     ws.on("pause", () => setIsPlaying(false));
     ws.on("finish", () => setIsPlaying(false));
     ws.on("error", () => {
-      setLoadError("Could not load audio");
-      toast.error("Could not load recording");
+      setLoadError(tr("Could not load audio"));
+      toast.error(tr("Could not load recording"));
     });
     return () => {
       ws.destroy();
@@ -110,10 +112,8 @@ export function MyRecordingsPage() {
         <div ref={setWaveNode} className="min-h-16 w-full" />
       </Modal>
       {list.isError ? (
-        // A failed request is not "no recordings": say it could not be loaded.
-        <p role="alert" className="text-sm text-[var(--text-muted)]">
-          {tr("Could not load recordings")}
-        </p>
+        // A failed request is not "no recordings": say so and offer another try.
+        <LoadError onRetry={() => void list.refetch()} />
       ) : list.isSuccess && list.data.length === 0 ? (
         <div className="vm-empty" role="status">
           <span className="vm-empty-mark" aria-hidden="true">
@@ -127,7 +127,7 @@ export function MyRecordingsPage() {
           <p>{t("portal.recordingsEmpty")}</p>
         </div>
       ) : (list.data ?? []).length === 0 ? null : (
-        <SectionCard title="Recordings" icon={FileAudio} tone="coral">
+        <SectionCard title={tr("Recordings")} icon={FileAudio} tone="coral">
           <div className="space-y-3">
             {list.data?.map((r) => (
               <div
@@ -143,7 +143,7 @@ export function MyRecordingsPage() {
                   </div>
                 </div>
                 <Button type="button" onClick={() => setPlayingId(r.id)}>
-                  Play
+                  {tr("Play")}
                 </Button>
               </div>
             ))}

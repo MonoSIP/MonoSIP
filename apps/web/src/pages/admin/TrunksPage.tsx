@@ -8,7 +8,26 @@ import { formatCallerId, parseCallerId } from "@monosip/shared";
 import { api } from "../../lib/api";
 import { DIAL_COUNTRIES } from "../../lib/dialCountries";
 import { Button, Checkbox, IconBtn, Modal, PageHeader, SectionCard, SelectField, TextAreaField, TextField, usePendingAction } from "../../components/ui";
+import { LoadError, useConfirmDelete } from "../../components/feedback";
 import { tr } from "../../i18n";
+
+// The status is stored as Asterisk reports it; the common states get a readable name.
+const STATUS_LABELS: Record<string, string> = {
+  unknown: "Unknown",
+  unreachable: "Unreachable",
+  reachable: "Reachable",
+  registered: "Registered",
+};
+
+function statusLabel(status: string): string {
+  const known = STATUS_LABELS[status];
+  return known ? tr(known) : status;
+}
+
+/** A host name, IPv4 or IPv6 address: anything else ends up verbatim in the SIP config. */
+function validHost(host: string): boolean {
+  return /^[A-Za-z0-9[]([A-Za-z0-9.:[\]-]*[A-Za-z0-9\]])?$/.test(host.trim());
+}
 
 type DialSettings = {
   allowedCountries?: string[];
@@ -165,6 +184,7 @@ export function TrunksPage() {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const actions = usePendingAction();
+  const { confirmDelete, dialog: deleteDialog } = useConfirmDelete();
   const [form, setForm] = useState<TrunkForm>(emptyForm);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [formOpen, setFormOpen] = useState(false);
@@ -207,7 +227,7 @@ export function TrunksPage() {
       });
     },
     onSuccess: () => {
-      toast.success(t("common.save"));
+      toast.success(tr("Saved"));
       void qc.invalidateQueries({ queryKey: ["settings"] });
     },
     onError: (e: Error) => toast.error(e.message),
@@ -225,7 +245,7 @@ export function TrunksPage() {
       return api.post("/api/v1/admin/trunks", body);
     },
     onSuccess: () => {
-      toast.success(editingId ? t("common.save") : t("trunks.add"));
+      toast.success(editingId ? tr("Saved") : tr("Provider added"));
       setForm(emptyForm());
       setEditingId(null);
       setFormOpen(false);
@@ -262,7 +282,7 @@ export function TrunksPage() {
       const s = await api.get<{ status: string; latencyMs?: number }>(
         `/api/v1/admin/trunks/${id}/status`,
       );
-      toast.message(`${s.status}${s.latencyMs != null ? ` · ${s.latencyMs}ms` : ""}`);
+      toast.message(`${statusLabel(s.status)}${s.latencyMs != null ? ` · ${s.latencyMs}ms` : ""}`);
       void qc.invalidateQueries({ queryKey: ["trunks"] });
     } catch (e) {
       toast.error((e as Error).message);
@@ -292,6 +312,9 @@ export function TrunksPage() {
           </Button>
         }
       >
+        {list.isError ? (
+          <LoadError onRetry={() => void list.refetch()} />
+        ) : (
         <table className="table">
           <thead>
             <tr>
@@ -322,7 +345,7 @@ export function TrunksPage() {
                 </td>
                 <td className="uppercase text-sm">{trow.transport ?? "udp"}</td>
                 <td>
-                  <span className="badge">{trow.status}</span>
+                  <span className="badge">{statusLabel(trow.status)}</span>
                   {trow.latencyMs != null ? ` ${trow.latencyMs}ms` : ""}
                 </td>
                 <td>{trow.enabled ? t("common.yes") : t("common.no")}</td>
@@ -335,7 +358,7 @@ export function TrunksPage() {
                       pending={actions.isPending(`toggle:${trow.id}`)}
                       onClick={() =>
                         void actions.run(`toggle:${trow.id}`, () =>
-                          toggle(trow).catch((e) => toast.error(String(e))),
+                          toggle(trow).catch((e: Error) => toast.error(e.message)),
                         )
                       }
                     />
@@ -351,16 +374,19 @@ export function TrunksPage() {
                       danger
                       pending={actions.isPending(`delete:${trow.id}`)}
                       onClick={() =>
-                        void actions.run(`delete:${trow.id}`, async () => {
-                          try {
-                            await api.delete(`/api/v1/admin/trunks/${trow.id}`);
-                            toast.success(t("common.delete"));
-                            if (editingId === trow.id) cancelEdit();
-                            void qc.invalidateQueries({ queryKey: ["trunks"] });
-                          } catch (e) {
-                            toast.error(String(e));
-                          }
-                        })
+                        confirmDelete(tr("trunk {{v0}}", { v0: trow.name }), () =>
+                          actions.run(`delete:${trow.id}`, async () => {
+                            try {
+                              await api.delete(`/api/v1/admin/trunks/${trow.id}`);
+                              toast.success(tr("Trunk deleted"));
+                              if (editingId === trow.id) cancelEdit();
+                              void qc.invalidateQueries({ queryKey: ["trunks"] });
+                            } catch (e) {
+                              // A trunk still used by a route is refused with a message naming the route.
+                              toast.error((e as Error).message);
+                            }
+                          }),
+                        )
                       }
                     />
                   </div>
@@ -369,7 +395,9 @@ export function TrunksPage() {
             ))}
           </tbody>
         </table>
+        )}
       </SectionCard>
+      {deleteDialog}
 
       <Modal
         open={formOpen}
@@ -385,6 +413,10 @@ export function TrunksPage() {
             e.preventDefault();
             if (save.isPending) return;
             if (form.callerId.trim() && !parseCallerId(form.callerId)) return;
+            if (!validHost(form.host)) {
+              toast.error(tr("Host must be a host name or an IP address"));
+              return;
+            }
             save.mutate();
           }}
         >
@@ -402,6 +434,8 @@ export function TrunksPage() {
             value={form.host}
             onChange={(e) => set("host", e.target.value)}
             placeholder="sip.provider.example"
+            hint={form.host.trim() && !validHost(form.host) ? tr("Host must be a host name or an IP address") : undefined}
+            aria-invalid={!!(form.host.trim() && !validHost(form.host))}
             required
           />
           <TextField

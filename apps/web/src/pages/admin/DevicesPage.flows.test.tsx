@@ -257,30 +257,103 @@ describe("DevicesPage QR", () => {
     renderPage();
 
     await userEvent.click(await screen.findByRole("button", { name: "QR" }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Error: no secret"));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("no secret"));
     expect(screen.queryByAltText("SIP QR")).not.toBeInTheDocument();
   });
 });
 
 describe("DevicesPage delete", () => {
-  it("deletes and refetches the list", async () => {
+  const confirmDelete = async (row: HTMLElement, answer = "Delete") => {
+    await userEvent.click(within(row).getByRole("button", { name: "Delete" }));
+    const confirm = await screen.findByRole("alertdialog");
+    const text = confirm.textContent;
+    await userEvent.click(within(confirm).getByRole("button", { name: answer }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    return text;
+  };
+  const deviceCalls = () => apiGet.mock.calls.filter(([p]) => p === "/api/v1/admin/devices").length;
+
+  it("asks before deleting, naming the device by MAC, model or neither, and deletes nothing when cancelled", async () => {
+    seed([
+      { id: "d1", extensionId: "e1", model: "T46U", mac: "aa:bb:cc:dd:ee:ff", provisioningProfile: null },
+      { id: "d2", extensionId: "e1", model: "X4U", mac: null, provisioningProfile: null },
+      { id: "d3", extensionId: "abcdef1234567890", model: null, mac: null, provisioningProfile: null },
+    ]);
+    renderPage();
+
+    const rows = () => screen.getAllByRole("row").slice(1);
+    await screen.findByText("T46U");
+    expect(await confirmDelete(rows()[0]!, "Cancel")).toContain("Delete device aa:bb:cc:dd:ee:ff of extension 201?");
+    expect(await confirmDelete(rows()[1]!, "Cancel")).toContain("Delete device X4U of extension 201?");
+    expect(await confirmDelete(rows()[2]!, "Cancel")).toContain("Delete device — of extension abcdef12?");
+    expect(apiDelete).not.toHaveBeenCalled();
+  });
+
+  it("deletes a confirmed device, says so and refetches the list", async () => {
     seed([{ id: "d1", extensionId: "e1", model: "m", mac: null, provisioningProfile: null }]);
     apiDelete.mockResolvedValue({});
     renderPage();
 
-    await userEvent.click(await screen.findByRole("button", { name: "Delete" }));
+    await confirmDelete((await screen.findByText("m")).closest("tr") as HTMLElement);
     await waitFor(() => expect(apiDelete).toHaveBeenCalledWith("/api/v1/admin/devices/d1"));
-    await waitFor(() =>
-      expect(apiGet.mock.calls.filter(([p]) => p === "/api/v1/admin/devices").length).toBe(2),
-    );
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Device deleted"));
+    await waitFor(() => expect(deviceCalls()).toBe(2));
   });
 
-  it("toasts a failed delete", async () => {
+  it("shows the server's message when a delete is refused, and reads the list again", async () => {
     seed([{ id: "d1", extensionId: "e1", model: "m", mac: null, provisioningProfile: null }]);
-    apiDelete.mockRejectedValue(new Error("in use"));
+    apiDelete.mockRejectedValue(new Error("Device not found"));
     renderPage();
 
-    await userEvent.click(await screen.findByRole("button", { name: "Delete" }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Error: in use"));
+    await confirmDelete((await screen.findByText("m")).closest("tr") as HTMLElement);
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Device not found"));
+    expect(toastSuccess).not.toHaveBeenCalled();
+    await waitFor(() => expect(deviceCalls()).toBe(2));
+  });
+});
+
+describe("DevicesPage load failure and MAC check", () => {
+  it("says the list could not be loaded instead of 'No devices yet', and retries", async () => {
+    let fail = true;
+    apiGet.mockImplementation(async (path: string) => {
+      if (path !== "/api/v1/admin/devices") return [];
+      if (fail) throw new Error("boom");
+      return [];
+    });
+    renderPage();
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Could not load this list");
+    expect(screen.queryByText("No devices yet.")).toBeNull();
+    fail = false;
+    await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("No devices yet.")).toBeInTheDocument();
+  });
+
+  it("refuses a MAC that is not 12 hex digits, marking the field, and sends it once corrected", async () => {
+    seed([]);
+    apiPost.mockResolvedValue({ id: "d9" });
+    renderPage();
+
+    await screen.findByText("No devices yet.");
+    await userEvent.click(screen.getByRole("button", { name: "Add device" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    await chooseOption(dialog.getAllByRole("combobox")[0]!, "201 — Ali");
+    const macInput = dialog.getByPlaceholderText("MAC (aa:bb:…)");
+    expect(macInput).not.toHaveAttribute("aria-invalid");
+    await userEvent.type(macInput, "aa:bb:zz");
+    expect(macInput).toHaveAttribute("aria-invalid", "true");
+    expect(dialog.getByText("MAC address must be 12 hex digits, e.g. aa:bb:cc:dd:ee:ff")).toBeInTheDocument();
+    await userEvent.click(dialog.getByRole("button", { name: "Add device" }));
+    expect(toastError).toHaveBeenCalledWith("MAC address must be 12 hex digits, e.g. aa:bb:cc:dd:ee:ff");
+    expect(apiPost).not.toHaveBeenCalled();
+
+    await userEvent.clear(macInput);
+    await userEvent.type(macInput, "AABB.CCDD.EEFF");
+    expect(macInput).not.toHaveAttribute("aria-invalid");
+    await userEvent.click(dialog.getByRole("button", { name: "Add device" }));
+    await waitFor(() =>
+      expect(apiPost).toHaveBeenCalledWith("/api/v1/admin/devices", expect.objectContaining({ mac: "AABB.CCDD.EEFF" })),
+    );
   });
 });

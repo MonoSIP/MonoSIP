@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { api } from "../../lib/api";
 import { Button, PageHeader, SectionCard } from "../../components/ui";
 import { tr } from "../../i18n";
+import { LoadError } from "../../components/feedback";
 import { fmtDateTime } from "../../lib/datetime";
 
 export function MissedPage() {
@@ -64,6 +65,9 @@ export function MissedPage() {
         actions={tabButtons}
       />
       <SectionCard title={tr("Missed calls")} icon={List} tone="coral" flush>
+        {list.isError ? (
+          <LoadError onRetry={() => void list.refetch()} />
+        ) : (
         <table className="table">
             <thead>
               <tr>
@@ -119,6 +123,7 @@ export function MissedPage() {
               )}
             </tbody>
           </table>
+        )}
       </SectionCard>
     </div>
   );
