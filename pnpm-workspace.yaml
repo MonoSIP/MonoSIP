@@ -23,6 +23,7 @@ overrides:
   "ws@8": "^8.23.0"             # fastify-websocket/jsdom>ws pong-flood DoS (high)
   axios: "^1.21.0"              # acme-client>axios fetch-signal prototype pollution (high)
   es-toolkit: "^1.53.1"         # recharts>es-toolkit compat template injection (high)
+  "js-yaml@4": "^4.3.3"       # eslint>js-yaml resource consumption (high, dev)
 minimumReleaseAgeExclude:
   - "@fastify/static@11.0.0"
   - node-forge@1.6.0
